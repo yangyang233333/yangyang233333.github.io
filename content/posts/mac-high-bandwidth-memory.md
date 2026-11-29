@@ -195,6 +195,8 @@ Intel 的普通桌面平台通道较少，但可以升级；Intel 的工作站�
 - [Intel：Core Ultra 9 Processor 285K 规格](https://www.intel.com/content/www/us/en/products/sku/241060/intel-core-ultra-9-processor-285k-36m-cache-up-to-5-70-ghz/specifications.html)
 - [Intel：Xeon w9-3495X 规格](https://www.intel.com/content/www/us/en/products/sku/233483/intel-xeon-w93495x-processor-105m-cache-1-90-ghz/specifications.html)
 - [Apple Developer：Explore the new system architecture of Apple silicon Macs](https://developer.apple.com/videos/play/wwdc2020/10686/)
+- [9to5Mac：M1 Pro and M1 Max deep dive，公开芯片接口与 LPDDR5-6400 资料整理](https://9to5mac.com/2021/10/25/m1-pro-and-m1-max-deep-dive/)
+- [Single 32-bit Sub-Channel DDR5 DIMMs：DDR5 64-bit 通道与两个 32-bit 子通道的论文说明](https://arxiv.org/html/2605.08725v1)
 - [Rohde & Schwarz：Efficient eye diagram testing in DDR3/DDR4 system designs](https://www.rohde-schwarz.com/us/applications/efficient-eye-diagram-testing-in-ddr3-ddr4-system-designs_56279-613934.html)
 - [Intel：Lunar Lake Architecture Fact Sheet，作为封装内存的对照资料](https://download.intel.com/newsroom/2024/client-computing/Lunar-Lake-Architecture-Fact-Sheet.pdf)
 - [Apple M1 Max 封装照片，Wikimedia Commons，CC0 1.0](https://commons.wikimedia.org/wiki/File:Apple_M1_Max.png)
