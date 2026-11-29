@@ -164,9 +164,9 @@ SoC 裸片 / LPDDR 封装
 
 512 bit 也不是“封装里有 512 根完全相同的线”。这个数字通常只表示并行传输的有效 DQ 数据位，不包括地址、命令、时钟、选通、电源和地。每组 DQ 在某个时刻主要服务读或写，不能把读峰值和写峰值简单相加。
 
-![Apple M1 Max 封装照片：SoC 与四个内存封装位于同一封装结构中](https://yangyang233333.github.io/images/mac-bandwidth/apple-m1-max-package.jpg)
+![Apple M1 Max 封装图：SoC 与四个内存封装位于同一封装结构中](https://yangyang233333.github.io/images/mac-bandwidth/apple-m1-max-package.jpg)
 
-*图：Apple M1 Max 封装照片。可从外观看到 SoC 与四个内存封装，不能仅凭照片确认内部控制器和总线分组。图片作者 Henriok，Wikimedia Commons，CC0 1.0。*
+*图：Apple M1 Max 封装图。可从外观看到 SoC 与四个内存封装，不能仅凭图片确认内部控制器和总线分组。图片作者 Henriok，Wikimedia Commons，CC0 1.0。*
 
 ## 为什么 Mac 可以牺牲升级性换带宽
 
