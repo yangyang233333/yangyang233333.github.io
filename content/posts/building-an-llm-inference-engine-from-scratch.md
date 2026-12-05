@@ -30,67 +30,7 @@ categories: ["AI Infra"]
 9. [重叠调度](https://yangyang233333.github.io/posts/building-an-llm-inference-engine-from-scratch/#overlap-scheduling)
 10. [torch.compile](https://yangyang233333.github.io/posts/building-an-llm-inference-engine-from-scratch/#torchcompile)
 
-## 1. 测试结果与基准测试 {#results-benchmarking}
-
-![在线服务测试中的首个 token 延迟（TTFT）](https://yangyang233333.github.io/images/llm-engine-zh/ttft.png)
-
-在线服务测试中的首个 token 延迟（TTFT）。每秒 1.8 个请求，纵轴为 ms，第 02 级的 2241 ms 超出了图的刻度。
-
-![在线服务测试中每个输出 token 的耗时（TPOT）](https://yangyang233333.github.io/images/llm-engine-zh/tpot.png)
-
-在线服务测试中每个输出 token 的耗时（TPOT）。每秒 1.8 个请求，纵轴为每个输出 token 的毫秒数。
-
-![在线服务测试中的相邻 token 延迟（ITL）](https://yangyang233333.github.io/images/llm-engine-zh/itl.png)
-
-在线服务测试中的相邻 token 延迟（ITL）。每秒 1.8 个请求，纵轴为相邻 token 的间隔，单位为 ms。
-
-![在线服务测试中的端到端延迟（E2E）](https://yangyang233333.github.io/images/llm-engine-zh/e2e.png)
-
-在线服务测试中的端到端延迟（E2E）。每秒 1.8 个请求，纵轴为每个请求的毫秒数。第 02 级的上须超出了绘图范围。
-
-![最大吞吐量](https://yangyang233333.github.io/images/llm-engine-zh/tps.png)
-
-最大吞吐量。纵轴为每秒生成的输出 token 数，越高越好。
-
-![共享前缀负载下的首个 token 延迟（TTFT）](https://yangyang233333.github.io/images/llm-engine-zh/pfx.png)
-
-共享前缀负载下的首个 token 延迟（TTFT）。每秒 8 个请求，384 个 token 共享，每个请求另有约 128 个自己的 token，纵轴为 ms。
-
-![延迟测试中一个解码步的耗时](https://yangyang233333.github.io/images/llm-engine-zh/dec.png)
-
-延迟测试中一个解码步的耗时。批大小为 8，输入 128 个 token，输出 64 个 token，纵轴为 ms。
-
-![延迟测试中整个批次的耗时](https://yangyang233333.github.io/images/llm-engine-zh/bat.png)
-
-延迟测试中整个批次的耗时。批大小为 8，输入 128 个 token，输出 64 个 token，纵轴为 ms。第 01 级超出了绘图范围。
-
-我们在一张 12 GB 的 RTX 3060 上用 bf16 测试 Qwen3-0.6B，并对照 Hugging Face 的实现检查结果是否正确。
-
-我们采集以下指标。
-- **TTFT**，首个 token 延迟，也就是等到第一个 token 生成要花多久。
-- **TPOT**，每个输出 token 的耗时。
-- **ITL**，相邻 token 之间的延迟，也就是两个 token 之间隔了多久。
-- **E2E**，从头到尾完成整次生成的耗时。
-
-我们记录这些指标的 p50、p90 和 p99，因为不同的优化会影响不同的分位数。
-
-为了得到这些数据，我们运行三种基准测试。
-- **serve** 模拟用户以平均每秒 1.8 个请求的速率到达，到达过程服从泊松分布。**这是主要的基准测试**，因为它模拟了真实环境里的行为，也能测出请求到达时间不均匀时引擎的表现。
-- **latency** 测量引擎执行一步要花多久，用它来找出内核或引擎本身的改进。
-- **throughput** 一次发出一批请求，看看引擎每秒能生成多少个 token（TPS）。
-
-我们主要关注 **serve** 基准测试，因为它最贴近真实使用情况。
-
-每次正式测试前我们都会预热，让所有需要即时编译（JIT）的代码完成编译，也让内核选择等工作先完成。
-
-每轮 serve 测试发送 100 个请求，提示词由随机 token 组成。输入以 512 个 token 为基准，输出以 128 个为基准，两种长度都在各自基准值的 ±80% 范围内均匀抽取。和真实服务一样，生成遇到 EOS（序列结束标记）就停止，因此输出平均约 90 个 token。除了 SGLang 的最大 TPS 取三次测试的平均值，其余数字都来自单次运行。vLLM 0.34.0 和 SGLang 0.5.23 都以 bf16 运行，采用默认配置，主表关闭前缀缓存，共享前缀表开启。SGLang 捕获解码 CUDA 图的批大小最大为 128。我们的引擎在进程内测试，vLLM 和 SGLang 则经过各自的 HTTP 服务器，因此每项延迟指标我们都稍占便宜。〔原注 12〕
-
-> **原注 12**　我们的引擎在进程内测试。测试驱动直接调用 `engine.step()`，对生成的 token 立即打时间戳，中间不经过 HTTP、分词或反分词。vLLM 和 SGLang 则通过各自兼容 OpenAI 的 HTTP 服务器，以流式方式测量。当每个 token 只花约 4–5 ms，这部分开销就不能忽略，因此这种测法对我们的引擎有利。
-
-完整的结果表在[附录](https://yangyang233333.github.io/posts/building-an-llm-inference-engine-from-scratch/#appendix-full-results)。
-
-所有代码都在 GitHub 的 `GuyOnWifi/scheduler` 仓库中。
-## 2. Qwen 概览 {#summary-of-qwen}
+## 1. Qwen 概览 {#summary-of-qwen}
 
 ![Qwen3 的架构。28 个解码器层依次堆叠。](https://yangyang233333.github.io/images/llm-engine-zh/scheduler-01.png)
 
@@ -130,7 +70,7 @@ class Engine(Protocol):
     def has_unfinished(self) -> bool: ...
 ```
 
-## 3. 静态批处理 {#static-batching}
+## 2. 静态批处理 {#static-batching}
 
 生成 token 受显存带宽限制。每个解码步里，GPU 都得从显存流式读取整个模型的权重，每条序列却只生成一个 token。例如，Qwen3-0.6B 的 bf16 权重大约占 1.2 GB。假设显存带宽为 360 GB/s（我这张 3060 的规格值）〔原注 13〕，就有下面的结果。
 
@@ -156,7 +96,7 @@ class Engine(Protocol):
 
 代码版本为 `rung-01-naive`（与上一版 `rung-00-qwen` 对比）。
 
-## 4. KV 缓存 {#kv-caching}
+## 3. KV 缓存 {#kv-caching}
 
 计算注意力要从每个嵌入向量算出三个向量，分别是键、查询和值。每个向量都通过矩阵乘法计算，依赖上一层的输出。因此，重新计算整条序列的代价尤其高。
 
@@ -220,7 +160,7 @@ class KVCache:
 
 代码版本为 `rung-02-kv-cache`（与上一版 `rung-01-naive` 对比）。
 
-## 5. 连续批处理 {#continuous-batching}
+## 4. 连续批处理 {#continuous-batching}
 
 ![静态批处理与连续批处理，逐个槽位对照。](https://yangyang233333.github.io/images/llm-engine-zh/scheduler-04.png)
 
@@ -293,7 +233,7 @@ while self.waiting_queue and len(self.running) < self.n_batch:
 
 代码版本为 `rung-03-continuous`（与上一版 `rung-02-kv-cache` 对比）。
 
-## 6. 分块预填充 {#chunked-prefill}
+## 5. 分块预填充 {#chunked-prefill}
 
 现在接纳请求时，我们会一次预填充整个提示词，所以批处理策略看起来更像下图。
 
@@ -333,7 +273,7 @@ while self.waiting_queue and len(self.running) < self.n_batch:
 
 代码版本为 `rung-04-chunked`（与上一版 `rung-03-continuous` 对比）。
 
-## 7. FlashAttention {#flash-attention}
+## 6. FlashAttention {#flash-attention}
 
 现在，我们的注意力实现会在显存中显式生成一个 n × n 矩阵。这有两个问题。
 1. GPU 做 softmax 这类运算时，需要把这个大矩阵搬进、搬出 HBM（显存），搬运很慢。
@@ -426,7 +366,7 @@ FlashInfer 要求先调用 `plan()`，传入 `indptr`（`input_ids` 这个不规
 
 代码版本为 `rung-05-flash-attn`（与上一版 `rung-04-chunked` 对比）。
 
-## 8. 分页 KV 缓存 {#paged-kv-cache}
+## 7. 分页 KV 缓存 {#paged-kv-cache}
 
 目前的 KV 缓存按一个固定的序列长度分配到最大容量。这样做虽然正确，效率却不高，因为大多数请求都达不到最大上下文长度。
 
@@ -546,7 +486,7 @@ if len(r.toks) > self.page_size * len(r.pages_idx):
 
 代码版本为 `rung-06-paged`（与上一版 `rung-05-flash-attn` 对比）。
 
-## 9. 前缀缓存 {#prefix-caching}
+## 8. 前缀缓存 {#prefix-caching}
 
 对一个给定的 token，它的 KV 只依赖它前面的 token，因此两段提示词只要前缀相同，这段前缀对应的 KV 也相同。这样一来，我们就能找出请求间的共同前缀，让它们共享这部分 KV 缓存。
 
@@ -674,7 +614,7 @@ for _ in range(num_pages_needed):
 
 代码版本为 `rung-07-prefix`（与上一版 `rung-06-paged` 对比）。
 
-## 10. CUDA Graphs {#cuda-graphs}
+## 9. CUDA Graphs {#cuda-graphs}
 
 ![对比即时执行时逐个启动内核和重放一张 CUDA 图。](https://yangyang233333.github.io/images/llm-engine-zh/scheduler-11.png)
 
@@ -770,7 +710,7 @@ def replay_graph(self, input_ids, meta, kv_cache, pad_to):
 
 代码版本为 `rung-08-graphs`（与上一版 `rung-07-prefix` 对比）。
 
-## 11. 重叠调度 {#overlap-scheduling}
+## 10. 重叠调度 {#overlap-scheduling}
 
 ![重叠调度让 CPU 提前一步工作。](https://yangyang233333.github.io/images/llm-engine-zh/scheduler-12.png)
 
@@ -849,7 +789,7 @@ if to_process:
 
 代码版本为 `rung-09-overlap`（与上一版 `rung-08-graphs` 对比）。
 
-## 12. torch.compile {#torchcompile}
+## 11. torch.compile {#torchcompile}
 
 在 PyTorch 的即时执行模式下，每个操作都单独运行内核，反复读写 HBM。`torch.compile()` 可以把这些内核**融合**在一起〔原注 9〕，把多次往返减为一次。
 
@@ -886,15 +826,15 @@ def _write_kv_and_attend(meta, kv_cache, k_rope, v_head, q_rope, wrapper):
 
 代码版本为 `rung-10-compile`（与上一版 `rung-09-overlap` 对比）。
 
-## 13. 最终结果 {#final-results}
+## 12. 最终结果 {#final-results}
 
-前面的 serve 基准测试中，同时在途的请求大约只有一个，所以我也把到达速率从每秒 1 个请求一直测到每秒 16 个。低负载时，我们比另外两个引擎每个 token 慢 0.3 到 0.5 ms。随着批次变大，开销被分摊到更多 token 上。到每秒 8 个请求时，我们就领先 vLLM 了，和 SGLang 的差距也保持在约 6% 以内。
+文末介绍的 serve 基准测试中，同时在途的请求大约只有一个，所以我也把到达速率从每秒 1 个请求一直测到每秒 16 个。低负载时，我们比另外两个引擎每个 token 慢 0.3 到 0.5 ms。随着批次变大，开销被分摊到更多 token 上。到每秒 8 个请求时，我们就领先 vLLM 了，和 SGLang 的差距也保持在约 6% 以内。
 
 ![不同负载下，TPOT 随请求到达速率的变化。](https://yangyang233333.github.io/images/llm-engine-zh/sweep.png)
 
 不同负载下，TPOT 随请求到达速率的变化。纵轴为每个输出 token 耗时的 p50，刻度从 3 ms 起。横轴为每秒到达的请求数。蓝线是我们的引擎，橙线是 vLLM，绿线是 SGLang。
 
-## 14. 结语 {#conclusion}
+## 13. 结语 {#conclusion}
 
 从 KV 缓存版本往后，经过八步优化，我们在最大负载下的 tok/s 提高到了大约原来的 14 倍（从 150 到 2143），TTFT 的 p50 从 2241 ms 降到 24 ms。
 
@@ -904,18 +844,19 @@ TPOT 的大幅改善主要来自内核和引擎本身的工作，而 TTFT 和 IT
 
 这篇文章我写得很开心，也希望你读完能从中学到点东西 :)
 
-## 15. 致谢 {#acknowledgements}
+## 14. 致谢 {#acknowledgements}
 
 感谢 Ian 和 Daniel 帮我通读了这篇文章的初稿。
 
 ## 参考资料 {#resources}
+
 - [Karpathy 讲 GPT 的视频](https://www.youtube.com/watch?v=kCc8FmEb1nY)，实现 Transformer 时我常看这份资料。
 - 所有配图都用 [Excalidraw](https://excalidraw.com/) 绘制。
 - [《剖析 vLLM》](https://www.aleksagordic.com/blog/vllm)，介绍了 vLLM 工作原理的细节。
 - 关于 Qwen 的架构，可读 [《Attention Is All You Need》](https://arxiv.org/abs/1706.03762)、[《RoFormer：旋转位置嵌入（RoPE）》](https://arxiv.org/abs/2104.09864)、[《GQA：分组查询注意力》](https://arxiv.org/abs/2305.13245)以及 [Hugging Face 博客的《设计位置编码》](https://huggingface.co/blog/designing-positional-encoding)。
 - [Nano vLLM](https://github.com/GeeeekExplorer/nano-vllm)，给了我做这个项目的灵感。
 
-## 16. 附录：完整结果 {#appendix-full-results}
+## 15. 附录：完整结果 {#appendix-full-results}
 
 **在线服务测试。随机提示词，每秒 1.8 个请求，另列最大 TPS**（延迟单位为 ms，每格依次为 p50 / p90 / p99）。
 
@@ -974,3 +915,64 @@ TPOT 的大幅改善主要来自内核和引擎本身的工作，而 TTFT 和 IT
 - **预填充**（prefill），第一次遍历提示词，一次处理提示词里的每个 token，填好 KV 缓存。
 - **解码**（decode），生成新的 token，每一步为每个请求生成一个，并从 KV 缓存读取先前的信息。
 - **HBM**（高带宽内存），这里指 GPU 的主存储器（显存），容量大，但比内核运算时所用的片上存储器慢得多。
+
+## 16. 测试结果与基准测试 {#results-benchmarking}
+
+![在线服务测试中的首个 token 延迟（TTFT）](https://yangyang233333.github.io/images/llm-engine-zh/ttft.png)
+
+在线服务测试中的首个 token 延迟（TTFT）。每秒 1.8 个请求，纵轴为 ms，第 02 级的 2241 ms 超出了图的刻度。
+
+![在线服务测试中每个输出 token 的耗时（TPOT）](https://yangyang233333.github.io/images/llm-engine-zh/tpot.png)
+
+在线服务测试中每个输出 token 的耗时（TPOT）。每秒 1.8 个请求，纵轴为每个输出 token 的毫秒数。
+
+![在线服务测试中的相邻 token 延迟（ITL）](https://yangyang233333.github.io/images/llm-engine-zh/itl.png)
+
+在线服务测试中的相邻 token 延迟（ITL）。每秒 1.8 个请求，纵轴为相邻 token 的间隔，单位为 ms。
+
+![在线服务测试中的端到端延迟（E2E）](https://yangyang233333.github.io/images/llm-engine-zh/e2e.png)
+
+在线服务测试中的端到端延迟（E2E）。每秒 1.8 个请求，纵轴为每个请求的毫秒数。第 02 级的上须超出了绘图范围。
+
+![最大吞吐量](https://yangyang233333.github.io/images/llm-engine-zh/tps.png)
+
+最大吞吐量。纵轴为每秒生成的输出 token 数，越高越好。
+
+![共享前缀负载下的首个 token 延迟（TTFT）](https://yangyang233333.github.io/images/llm-engine-zh/pfx.png)
+
+共享前缀负载下的首个 token 延迟（TTFT）。每秒 8 个请求，384 个 token 共享，每个请求另有约 128 个自己的 token，纵轴为 ms。
+
+![延迟测试中一个解码步的耗时](https://yangyang233333.github.io/images/llm-engine-zh/dec.png)
+
+延迟测试中一个解码步的耗时。批大小为 8，输入 128 个 token，输出 64 个 token，纵轴为 ms。
+
+![延迟测试中整个批次的耗时](https://yangyang233333.github.io/images/llm-engine-zh/bat.png)
+
+延迟测试中整个批次的耗时。批大小为 8，输入 128 个 token，输出 64 个 token，纵轴为 ms。第 01 级超出了绘图范围。
+
+我们在一张 12 GB 的 RTX 3060 上用 bf16 测试 Qwen3-0.6B，并对照 Hugging Face 的实现检查结果是否正确。
+
+我们采集以下指标。
+- **TTFT**，首个 token 延迟，也就是等到第一个 token 生成要花多久。
+- **TPOT**，每个输出 token 的耗时。
+- **ITL**，相邻 token 之间的延迟，也就是两个 token 之间隔了多久。
+- **E2E**，从头到尾完成整次生成的耗时。
+
+我们记录这些指标的 p50、p90 和 p99，因为不同的优化会影响不同的分位数。
+
+为了得到这些数据，我们运行三种基准测试。
+- **serve** 模拟用户以平均每秒 1.8 个请求的速率到达，到达过程服从泊松分布。**这是主要的基准测试**，因为它模拟了真实环境里的行为，也能测出请求到达时间不均匀时引擎的表现。
+- **latency** 测量引擎执行一步要花多久，用它来找出内核或引擎本身的改进。
+- **throughput** 一次发出一批请求，看看引擎每秒能生成多少个 token（TPS）。
+
+我们主要关注 **serve** 基准测试，因为它最贴近真实使用情况。
+
+每次正式测试前我们都会预热，让所有需要即时编译（JIT）的代码完成编译，也让内核选择等工作先完成。
+
+每轮 serve 测试发送 100 个请求，提示词由随机 token 组成。输入以 512 个 token 为基准，输出以 128 个为基准，两种长度都在各自基准值的 ±80% 范围内均匀抽取。和真实服务一样，生成遇到 EOS（序列结束标记）就停止，因此输出平均约 90 个 token。除了 SGLang 的最大 TPS 取三次测试的平均值，其余数字都来自单次运行。vLLM 0.34.0 和 SGLang 0.5.23 都以 bf16 运行，采用默认配置，主表关闭前缀缓存，共享前缀表开启。SGLang 捕获解码 CUDA 图的批大小最大为 128。我们的引擎在进程内测试，vLLM 和 SGLang 则经过各自的 HTTP 服务器，因此每项延迟指标我们都稍占便宜。〔原注 12〕
+
+> **原注 12**　我们的引擎在进程内测试。测试驱动直接调用 `engine.step()`，对生成的 token 立即打时间戳，中间不经过 HTTP、分词或反分词。vLLM 和 SGLang 则通过各自兼容 OpenAI 的 HTTP 服务器，以流式方式测量。当每个 token 只花约 4–5 ms，这部分开销就不能忽略，因此这种测法对我们的引擎有利。
+
+完整的结果表在[附录](https://yangyang233333.github.io/posts/building-an-llm-inference-engine-from-scratch/#appendix-full-results)。
+
+所有代码都在 GitHub 的 `GuyOnWifi/scheduler` 仓库中。
