@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SwarmIO 的 GPU 读请求</title>
+  <style>
+    body, figure { margin: 0; background: white; }
+    svg { display: block; width: 100%; height: auto; }
+    text { font-family: "Noto Sans SC", "WenQuanYi Zen Hei", sans-serif; fill: #222; }
+    .actor { font-size: 30px; font-weight: 700; }
+    .message { font-size: 25px; }
+    .action { font-size: 25px; font-weight: 600; }
+  </style>
+</head>
+<body><figure>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 570" role="img"
+       aria-labelledby="read-path-title read-path-desc">
+    <title id="read-path-title">SwarmIO 的 GPU 读请求</title>
+    <desc id="read-path-desc">调度线程从 GPU 提交队列成批取命令，用共享时序模型为请求定时。工作线程让 DSA 把主机存储块复制到显存，复制完成且目标时刻已到，才写 GPU 完成队列。</desc>
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+        <path d="M0 0L10 5L0 10Z" fill="#555"/>
+      </marker>
+      <marker id="completion" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+        <path d="M0 0L10 5L0 10Z" fill="#222"/>
+      </marker>
+    </defs>
+    <rect width="680" height="570" fill="white"/>
+    <!-- Lifelines distinguish the GPU endpoint and the two CPU threads in one service unit. -->
+    <g stroke="#929292" stroke-width="2" stroke-dasharray="5 6">
+      <path d="M88 76V550"/><path d="M340 76V550"/><path d="M592 76V550"/>
+    </g>
+    <g fill="none" stroke="#555" stroke-width="3" marker-end="url(#arrow)">
+      <path d="M88 158H337"/><path d="M340 298H589"/><path d="M592 392H91"/>
+    </g>
+    <path d="M592 526H91" fill="none" stroke="#222" stroke-width="4" marker-end="url(#completion)"/>
+    <g fill="#f4f5f5" stroke="#666" stroke-width="2">
+      <rect x="20" y="20" width="136" height="56" rx="6"/>
+      <rect x="256" y="20" width="168" height="56" rx="6"/>
+      <rect x="508" y="20" width="168" height="56" rx="6"/>
+    </g>
+    <g text-anchor="middle" class="actor">
+      <text x="88" y="59">GPU</text><text x="340" y="59">调度线程</text><text x="592" y="59">工作线程</text>
+    </g>
+    <g text-anchor="middle">
+      <text class="message" x="214" y="116">门铃更新后</text>
+      <text class="message" x="214" y="146">DSA 成批取 SQ 命令</text>
+      <rect x="206" y="184" width="268" height="54" rx="6" fill="#f4f5f5" stroke="#666" stroke-width="2"/>
+      <text class="action" x="340" y="220">查询全局时序模型</text>
+      <text class="message" x="466" y="284">请求及目标完成时刻</text>
+      <rect x="120" y="330" width="440" height="52" fill="white"/>
+      <text class="message" x="340" y="352">DSA 执行数据拷贝</text>
+      <text class="message" x="340" y="382">主机 DRAM → GPU 缓冲区</text>
+      <rect x="398" y="424" width="266" height="54" rx="6" fill="#fdfab4" stroke="#555" stroke-width="2"/>
+      <text class="action" x="531" y="461">拷贝完成且已到时</text>
+      <rect x="220" y="487" width="240" height="29" fill="white"/>
+      <text class="message" x="340" y="514">写入 GPU 的 CQ</text>
+    </g>
+  </svg>
+</figure></body>
+</html>
