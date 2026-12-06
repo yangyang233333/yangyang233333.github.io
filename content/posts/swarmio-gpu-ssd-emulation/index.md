@@ -1,5 +1,5 @@
 ---
-title: "[arXiv 26] SwarmIO：面向一亿 IOPS 的 SSD 仿真"
+title: "[arXiv] SwarmIO：面向一亿 IOPS 的 SSD 仿真"
 date: 2026-12-06T16:18:00+08:00
 draft: false
 description: "SwarmIO 用四个 DSA 仿真 GPU 发起的 SSD 随机读，每秒完成 3860 万次。"
