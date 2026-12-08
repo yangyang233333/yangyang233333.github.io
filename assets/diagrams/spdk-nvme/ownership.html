@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>一次 NVMe 读的内存交接</title>
+  <style>
+    body, figure { margin: 0; background: #fff; }
+    svg { display: block; width: 100%; height: auto; }
+    text { fill: #222; font-family: "Noto Sans SC", "WenQuanYi Zen Hei", sans-serif; text-anchor: middle; }
+    .actor { font-size: 29px; font-weight: 700; }
+    .step { font-size: 26px; font-weight: 600; }
+    .guide { stroke: #777; stroke-width: 2; stroke-dasharray: 5 7; }
+    .access { fill: none; stroke: #444; stroke-width: 3; marker-end: url(#arrow); }
+  </style>
+</head>
+<body><figure>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 630" role="img" aria-labelledby="read-title read-desc">
+    <title id="read-title">一次本地 PCIe NVMe 读：命令、数据和完成通知</title>
+    <desc id="read-desc">从上到下：CPU 写 SQ 命令，写屏障后更新 SSD 的 SQ 尾门铃；SSD 读走命令，先将数据写入主机缓冲区，再向 CQ 发布完成项；CPU 轮询 CQ，检查状态并回调，最后用 CQ 头门铃归还队列空间。箭头由访问发起方指向访问目标。</desc>
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+        <path d="M0 0L10 5L0 10Z" fill="#444"/>
+      </marker>
+    </defs>
+    <rect width="640" height="630" fill="#fff"/>
+    <!-- 时间从上到下；箭头表示发起访问的一方，不表示 PCIe 读响应的数据方向。 -->
+    <g class="guide"><path d="M76 66V614"/><path d="M320 66V614"/><path d="M564 66V614"/></g>
+    <g fill="#f4f5f5" stroke="#666" stroke-width="2">
+      <rect x="8" y="10" width="136" height="56" rx="6"/>
+      <rect x="231" y="10" width="178" height="56" rx="6"/>
+      <rect x="493" y="10" width="142" height="56" rx="6"/>
+    </g>
+    <g class="actor">
+      <text x="76" y="48">CPU</text><text x="320" y="48">主机内存</text><text x="564" y="48">SSD</text>
+    </g>
+    <g class="access">
+      <path d="M76 133H317"/><path d="M76 204H561"/><path d="M564 277H323"/>
+      <path d="M564 350H323"/><path d="M564 423H323"/><path d="M76 496H317"/><path d="M76 602H561"/>
+    </g>
+    <g class="step">
+      <text x="198" y="119">写 SQ 命令</text>
+      <rect x="140" y="153" width="360" height="42" fill="#fff"/>
+      <text x="320" y="186">写屏障后，写 SQ 尾门铃</text>
+      <text x="442" y="262">DMA 读 SQ 命令</text>
+      <rect x="303" y="305" width="272" height="36" rx="5" fill="#fdfab4"/>
+      <text x="439" y="332">DMA 写数据缓冲区</text>
+      <text x="442" y="408">DMA 写 CQ 完成项</text>
+      <text x="198" y="481">检查 P，读取 CQE</text>
+      <rect x="8" y="509" width="256" height="44" rx="5" fill="#cdeaf5"/>
+      <text x="136" y="540">回调检查读状态</text>
+      <rect x="193" y="555" width="254" height="38" fill="#fff"/>
+      <text x="320" y="583">写 CQ 头门铃</text>
+    </g>
+  </svg>
+</figure></body>
+</html>
