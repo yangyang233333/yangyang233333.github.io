@@ -271,9 +271,9 @@ def generate_root_archive(posts: list[dict[str, Any]], stats: dict[str, Any]) ->
             f"| {p['date']} | [{_md_escape_cell(p['title'])}]({p['src_path']}) | {tags_str} |"
         )
 
-    content = f"""---
-title: "Hellokitty's Blog"
-description: "Hellokitty's Blog 全部文章归档，聚焦 AI Infra、Storage、Compute、C++ / Rust 技术笔记与顶会论文导读。"
+    content = """---
+title: "文章归档"
+description: "AI Infra、Storage、Compute、C++ / Rust 技术笔记与顶会论文导读。"
 hide_title: true
 search:
   exclude: true
@@ -318,7 +318,7 @@ hide:
 
 def build_nav(posts: list[dict[str, Any]]) -> list[Any]:
     return [
-        {"Hellokitty's Blog": "index.md"},
+        {"文章归档": "index.md"},
     ]
 
 

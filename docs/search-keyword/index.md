@@ -1,5 +1,5 @@
 ---
-title: "按标签 / 关键词检索 · Hellokitty's Blog"
+title: "按标签 / 关键词检索"
 description: "输入完整、部分或近似标签关键词，检索相关技术文章与论文解读。"
 hide:
   - toc

@@ -1,5 +1,5 @@
 ---
-title: "按自定义条件检索 · Hellokitty's Blog"
+title: "按自定义条件检索"
 description: "输入一次检索内容，自由勾选标签关键词、文章标题、正文摘要中任意一项或多项进行组合检索。"
 hide:
   - toc

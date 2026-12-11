@@ -1,5 +1,5 @@
 ---
-title: "按文章标题检索 · Hellokitty's Blog"
+title: "按文章标题检索"
 description: "输入完整或部分中英文文章标题，检索全部技术文章。"
 hide:
   - toc

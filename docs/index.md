@@ -1,6 +1,6 @@
 ---
-title: "Hellokitty's Blog"
-description: "Hellokitty's Blog 全部文章归档，聚焦 AI Infra、Storage、Compute、C++ / Rust 技术笔记与顶会论文导读。"
+title: "文章归档"
+description: "AI Infra、Storage、Compute、C++ / Rust 技术笔记与顶会论文导读。"
 hide_title: true
 search:
   exclude: true

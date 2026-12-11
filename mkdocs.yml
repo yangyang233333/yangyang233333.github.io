@@ -1,4 +1,4 @@
-site_name: Hellokitty's Blog
+site_name: 文章归档
 site_description: "AI Infra · 大模型推理 · GPU 存储直达 · NVMe/SPDK · RDMA · 系统编程 | 技术笔记与顶会论文导读"
 site_url: https://yangyang233333.github.io/
 repo_url: https://github.com/yangyang233333/yangyang233333.github.io
@@ -83,6 +83,6 @@ markdown_extensions:
   - tables
   - footnotes
 
-# nav is dynamically generated with live post counts by scripts/hooks.py
+# Fallback navigation before the build hook runs.
 nav:
-  - 📚 全部文章归档: index.md
+  - 文章归档: index.md

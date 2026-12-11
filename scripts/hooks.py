@@ -1,7 +1,7 @@
-"""MkDocs build hooks for Hellokitty's Blog (PaperHub Material theme).
+"""MkDocs build hooks for the article archive (PaperHub Material theme).
 
 1. on_config: regenerates search JSONs, archive page, homepage article list,
-   and dynamically builds the minimal nav (首页 + 全部文章归档).
+   and sets the archive as the only entry in the site navigation.
 2. on_page_markdown: formats blog post pages with a single clean H1 title,
    normalized heading hierarchy, and a PaperHub-styled metadata strip (date,
    reading time, archive link, and clickable tag chips).

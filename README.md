@@ -1,4 +1,4 @@
-# Hellokitty's Blog
+# 文章归档
 
 基于 [MkDocs](https://www.mkdocs.org/) + [Material for MkDocs](https://squidfunk.github.io/mkdocs-material/)（采用 [PaperHub](https://github.com/xuanway/paperhub) 网站框架与紫色主题 UI）搭建，通过 GitHub Actions 自动构建并部署到 GitHub Pages。
 

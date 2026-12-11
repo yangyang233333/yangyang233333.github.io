@@ -1,5 +1,5 @@
 ---
-title: "按正文摘要检索 · Hellokitty's Blog"
+title: "按正文摘要检索"
 description: "输入完整或部分词组，检索全部文章的摘要与正文内容。"
 hide:
   - toc
