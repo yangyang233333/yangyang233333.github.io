@@ -50,6 +50,30 @@
   function initHomeBtn() {
     var existing = document.getElementById("ph-homebtn");
     if (existing) existing.remove();
+
+    var title = document.querySelector(".md-header__title");
+    if (!title || title.dataset.homeBound === "1") return;
+    title.dataset.homeBound = "1";
+    title.setAttribute("role", "link");
+    title.setAttribute("tabindex", "0");
+    title.title = "返回主页";
+
+    function goHome() {
+      var logo = document.querySelector(".md-header__button.md-logo");
+      if (logo && typeof logo.click === "function") {
+        logo.click();
+      } else {
+        window.location.href = getBase();
+      }
+    }
+
+    title.addEventListener("click", goHome);
+    title.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        goHome();
+      }
+    });
   }
 
   /* ───────────────────────────────────────────────────────────
