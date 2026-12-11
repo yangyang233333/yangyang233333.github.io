@@ -13,9 +13,15 @@ body:has(.post-content) .md-header__button[for="__drawer"] {
 
 .post-content img {
   display: block;
-  max-width: min(85%, 40rem);
+  width: auto;
   height: auto;
+  max-width: min(72%, 600px);
+  max-height: min(52vh, 480px);
   margin-inline: auto;
+}
+
+.post-content p:has(> img:only-child) {
+  margin-block: 1.5em;
 }
 
 /* On narrow screens the section index opens above the article. */
