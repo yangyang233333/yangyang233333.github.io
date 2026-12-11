@@ -55,6 +55,7 @@ extra:
 
 extra_css:
   - stylesheets/extra.css
+  - stylesheets/article.css
 
 extra_javascript:
   - assets/javascripts/custom.js

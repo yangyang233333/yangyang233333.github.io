@@ -1,6 +1,51 @@
 {% extends "base.html" %}
 
+{% set is_post = page and page.file and page.file.src_uri.startswith("posts/") %}
+{% set post_toc = page.toc if is_post and "toc" not in (page.meta.hide or []) else [] %}
+{% set first_heading = post_toc | first %}
+{% if first_heading and first_heading.level == 1 %}
+  {% set post_toc = first_heading.children %}
+{% endif %}
+
 {% block announce %}{% endblock %}
+
+{% block site_nav %}
+  {% if not is_post %}
+    {{ super() }}
+  {% elif post_toc %}
+    <aside class="md-sidebar post-toc" data-md-component="sidebar" data-md-type="toc">
+      <div class="md-sidebar__scrollwrap">
+        <div class="md-sidebar__inner">
+          {% include "partials/toc.html" %}
+        </div>
+      </div>
+    </aside>
+  {% endif %}
+{% endblock %}
+
+{% block container %}
+  {% if is_post %}
+    <div class="md-content" data-md-component="content">
+      <article class="md-content__inner md-typeset post-content">
+        {% if post_toc %}
+          <details class="post-toc-mobile">
+            <summary>本文目录</summary>
+            <nav aria-label="本文目录">
+              <ul>
+                {% for toc_item in post_toc %}
+                  {% include "partials/toc-item.html" %}
+                {% endfor %}
+              </ul>
+            </nav>
+          </details>
+        {% endif %}
+        {{ self.content() }}
+      </article>
+    </div>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock %}
 
 {% block htmltitle %}
 {% if page and page.is_homepage %}
@@ -18,9 +63,6 @@
 <meta name="robots" content="index,follow" />
 
 {% if page %}
-{% set _src = (page.file.src_uri if page and page.file else '') %}
-{% set _is_article = page and _src.startswith('posts/') %}
-
 {% set _seo_title_raw = (page.meta.title if page and page.meta and page.meta.title else page.title) %}
 {% set _seo_title = _seo_title_raw | e %}
 {% set _desc_raw = (page.meta.description if page and page.meta and page.meta.description else (config.site_description | default(''))) %}
@@ -33,7 +75,7 @@
 
 <!-- OpenGraph -->
 <meta property="og:site_name" content="{{ config.site_name }}" />
-<meta property="og:type" content="{% if _is_article %}article{% else %}website{% endif %}" />
+<meta property="og:type" content="{% if is_post %}article{% else %}website{% endif %}" />
 <meta property="og:url" content="{{ page.canonical_url }}" />
 <meta property="og:title" content="{{ _seo_title }}" />
 <meta property="og:description" content="{{ _desc }}" />

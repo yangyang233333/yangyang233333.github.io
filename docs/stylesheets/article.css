@@ -1,0 +1,55 @@
+/* Article pages have a section index, not the site navigation drawer. */
+body:has(.post-content) .md-header__button[for="__drawer"] {
+  display: none;
+}
+
+.post-toc {
+  display: none;
+}
+
+.post-content {
+  margin-inline: 0.8rem;
+}
+
+.post-content img {
+  display: block;
+  max-width: min(85%, 40rem);
+  height: auto;
+  margin-inline: auto;
+}
+
+/* On narrow screens the section index opens above the article. */
+.post-content .post-toc-mobile {
+  max-width: 100%;
+  width: fit-content;
+}
+
+/* The TOC precedes the content in the theme's flex layout. */
+@media screen and (min-width: 60em) {
+  .post-toc {
+    display: block;
+    height: 0;
+  }
+
+  .no-js .post-toc {
+    height: auto;
+  }
+
+  .post-toc .md-sidebar__scrollwrap {
+    border-inline-end: 1px solid var(--md-default-fg-color--lightest);
+  }
+
+  .post-toc ~ .md-content > .post-content {
+    margin-inline: 1.2rem;
+  }
+
+  .post-content .post-toc-mobile {
+    display: none;
+  }
+}
+
+@media print {
+  .post-content .post-toc-mobile {
+    display: none;
+  }
+}
