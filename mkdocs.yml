@@ -1,0 +1,87 @@
+site_name: Hellokitty's Blog
+site_description: "AI Infra · 大模型推理 · GPU 存储直达 · NVMe/SPDK · RDMA · 系统编程 | 技术笔记与顶会论文导读"
+site_url: https://yangyang233333.github.io/
+repo_url: https://github.com/yangyang233333/yangyang233333.github.io
+repo_name: GitHub
+docs_dir: docs
+site_dir: site
+
+not_in_nav: |
+  /posts/*.md
+  /posts/**/*.md
+  /search-keyword/index.md
+  /search-title/index.md
+  /search-abstract/index.md
+  /search-custom/index.md
+
+theme:
+  name: material
+  language: zh
+  custom_dir: overrides
+  favicon: assets/favicon.svg
+  icon:
+    logo: material/book-open-variant
+    repo: fontawesome/brands/github
+  features:
+    - navigation.instant
+    - navigation.instant.progress
+    - navigation.top
+    - content.code.copy
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: deep purple
+      toggle:
+        icon: custom/sun
+        name: Switch to Dark Mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: deep purple
+      toggle:
+        icon: custom/moon
+        name: Switch to Light Mode
+  font:
+    text: Noto Sans SC
+    code: JetBrains Mono
+
+hooks:
+  - scripts/hooks.py
+
+extra:
+  generator: false
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - assets/javascripts/custom.js
+
+plugins:
+  - search:
+      lang: zh
+  - minify:
+      minify_html: true
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - tables
+  - footnotes
+
+# nav is dynamically generated with live post counts by scripts/hooks.py
+nav:
+  - 📚 全部文章归档: index.md
