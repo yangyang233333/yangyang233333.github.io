@@ -1,7 +1,6 @@
 /**
  * PaperHub Custom JS v4
  *
- * 1. Homepage button — injected next to the site title in header
  * 2. Search box    — top-10 word-cloud keywords as quick suggestions
  * 3. Conference nav strip — rendered server-side (overrides/main.html)
  * 4. Catalog search — fuzzy keyword, bilingual paper-title, and abstract lookup
@@ -42,38 +41,6 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
-  }
-
-  /* ───────────────────────────────────────────────────────────
-     1. HOMEPAGE BUTTON  (injected after site title in header)
-  ─────────────────────────────────────────────────────────── */
-  function initHomeBtn() {
-    var existing = document.getElementById("ph-homebtn");
-    if (existing) existing.remove();
-
-    var title = document.querySelector(".md-header__title");
-    if (!title || title.dataset.homeBound === "1") return;
-    title.dataset.homeBound = "1";
-    title.setAttribute("role", "link");
-    title.setAttribute("tabindex", "0");
-    title.title = "返回主页";
-
-    function goHome() {
-      var logo = document.querySelector(".md-header__button.md-logo");
-      if (logo && typeof logo.click === "function") {
-        logo.click();
-      } else {
-        window.location.href = getBase();
-      }
-    }
-
-    title.addEventListener("click", goHome);
-    title.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        goHome();
-      }
-    });
   }
 
   /* ───────────────────────────────────────────────────────────
@@ -1592,7 +1559,6 @@
   ─────────────────────────────────────────────────────────── */
 
   function reinit() {
-    initHomeBtn();
     initSearch();
     initHeroStats();
     initCatalogSearch();
@@ -1602,7 +1568,6 @@
   }
 
   function boot() {
-    initHomeBtn();
     initSearch();
     initHeroStats();
     initCatalogSearch();

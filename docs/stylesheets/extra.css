@@ -14,12 +14,8 @@
   width: 1.4rem;
 }
 
-/* ── Make header title clickable ── */
-.md-header__title {
-  cursor: pointer;
-}
-.md-header__title:hover .md-ellipsis {
-  opacity: 0.8;
+.md-header__spacer {
+  flex: 1;
 }
 
 /* ── Light mode: purple theme RGB(102,51,153) ── */
@@ -1482,29 +1478,6 @@
   opacity: 0.88;
 }
 
-/* Header home button */
-#ph-homebtn,
-.ph-homebtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: 8px;
-  padding: 3px 10px;
-  border-radius: 4px;
-  background: rgba(255,255,255,0.15);
-  color: #fff !important;
-  font-size: 0.78rem;
-  text-decoration: none !important;
-  transition: background 0.15s;
-  white-space: nowrap;
-}
-
-#ph-homebtn:hover,
-.ph-homebtn:hover {
-  background: rgba(255,255,255,0.28);
-  color: #fff !important;
-}
-
 @media (max-width: 600px) {
   .wc-canvas-wrap {
     width: min(100%, 360px);
@@ -1545,13 +1518,6 @@
     width: min(96%, 380px);
     min-height: 180px;
     height: auto;
-  }
-
-  #ph-homebtn,
-  .ph-homebtn {
-    margin-left: 6px;
-    padding: 2px 8px;
-    font-size: 0.72rem;
   }
 }
 

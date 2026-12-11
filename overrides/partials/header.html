@@ -1,0 +1,43 @@
+{# Keep Material's header controls without the clickable site title. #}
+{% set header_class = "md-header" %}
+{% if "navigation.tabs.sticky" in features %}
+  {% set header_class = header_class ~ " md-header--shadow md-header--lifted" %}
+{% elif "navigation.tabs" not in features %}
+  {% set header_class = header_class ~ " md-header--shadow" %}
+{% endif %}
+<header class="{{ header_class }}" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="{{ lang.t('header') }}">
+    <a class="md-header__button md-logo" data-md-component="logo"
+       href="{{ config.extra.homepage | d(nav.homepage.url, true) | url }}"
+       title="返回主页" aria-label="返回主页">
+      {% include "partials/logo.html" %}
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      {% include ".icons/" ~ (config.theme.icon.menu or "material/menu") ~ ".svg" %}
+    </label>
+    <span class="md-header__spacer" aria-hidden="true"></span>
+    {% if config.theme.palette is not mapping %}
+      {% if config.theme.palette %}
+        {% include "partials/palette.html" %}
+      {% endif %}
+      {% include "partials/javascripts/palette.html" %}
+    {% endif %}
+    {% if config.extra.alternate %}
+      {% include "partials/alternate.html" %}
+    {% endif %}
+    {% if "material/search" in config.plugins and config.plugins["material/search"].config.enabled %}
+      <label class="md-header__button md-icon" for="__search">
+        {% include ".icons/" ~ (config.theme.icon.search or "material/magnify") ~ ".svg" %}
+      </label>
+      {% include "partials/search.html" %}
+    {% endif %}
+    {% if config.repo_url %}
+      <div class="md-header__source">
+        {% include "partials/source.html" %}
+      </div>
+    {% endif %}
+  </nav>
+  {% if "navigation.tabs.sticky" in features and "navigation.tabs" in features %}
+    {% include "partials/tabs.html" %}
+  {% endif %}
+</header>
