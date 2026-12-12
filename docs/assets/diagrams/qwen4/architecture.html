@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B 文本主干</title>
+  <style>
+    body, figure { margin: 0; background: #fff; }
+    figure { overflow-x: auto; }
+    svg { display: block; min-width: 640px; width: 100%; height: auto; }
+    text { fill: #222; font: 32px "Noto Sans SC", "WenQuanYi Zen Hei", sans-serif; }
+    .name { font-weight: 700; }
+    .detail { font-size: 26px; fill: #4f5050; }
+    @media print { figure { overflow: visible; } svg { min-width: 0; } }
+  </style>
+</head>
+<body>
+<figure>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 632"
+       role="img" aria-labelledby="qwen4-architecture-title qwen4-architecture-desc">
+    <title id="qwen4-architecture-title">Qwen4-35B-A3B 的 N-gram 查表与混合注意力</title>
+    <desc id="qwen4-architecture-desc">输入 token ID 同时用于模型主干和 N-gram 查表。二元组和三元组查得的嵌入只注入第 2 层。每组前三层为 Gated DeltaNet，第 4 层为 Qwen 稀疏注意力，其余 9 组重复这个注意力布局。</desc>
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5"
+              markerWidth="5" markerHeight="5" orient="auto">
+        <path d="M0 1L9 5L0 9Z" fill="#555"/>
+      </marker>
+    </defs>
+    <rect width="640" height="632" fill="#fff"/>
+    <rect x="248" y="148" width="384" height="344" rx="8" fill="#f6f7f7" stroke="#747879" stroke-width="2"/>
+
+    <!-- The lookup forks from token IDs; only the absolute second layer consumes it. -->
+    <g fill="none" stroke="#555" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)">
+      <path d="M316 120V128Q316 136 308 136H124Q116 136 116 144V248"/>
+      <path d="M440 120V192"/>
+      <path d="M216 296H264"/>
+      <path d="M440 252V264"/>
+      <path d="M440 324V336"/>
+      <path d="M440 396V408"/>
+      <path d="M440 468V532"/>
+    </g>
+    <text x="24" y="43" class="name">Qwen4-35B-A3B 文本主干</text>
+    <rect x="192" y="64" width="372" height="56" rx="6" fill="#fff" stroke="#555" stroke-width="2"/>
+    <text x="378" y="101" text-anchor="middle" class="name">输入 token ID</text>
+
+    <rect x="16" y="252" width="200" height="88" rx="6" fill="#fffdeb" stroke="#8a6b15" stroke-width="2"/>
+    <text x="116" y="287" text-anchor="middle" class="name">N-gram 查表</text>
+    <text x="116" y="320" text-anchor="middle" class="detail">二元组、三元组</text>
+
+    <text x="268" y="181" class="name">第一组（1 至 4 层）</text>
+    <g fill="#fff" stroke="#747879" stroke-width="2">
+      <rect x="268" y="196" width="344" height="56" rx="6"/>
+      <rect x="268" y="268" width="344" height="56" rx="6"/>
+      <rect x="268" y="340" width="344" height="56" rx="6"/>
+      <rect x="268" y="412" width="344" height="56" rx="6"/>
+      <rect x="268" y="536" width="344" height="72" rx="6"/>
+    </g>
+    <g text-anchor="middle" class="name">
+      <text x="440" y="235">第 1 层 · GDN</text>
+      <text x="440" y="307">第 2 层 · GDN</text>
+      <text x="440" y="379">第 3 层 · GDN</text>
+      <text x="440" y="451">第 4 层 · QSA</text>
+      <text x="440" y="565">后续 9 组</text>
+    </g>
+    <text x="440" y="595" text-anchor="middle" class="detail">只重复注意力布局</text>
+  </svg>
+</figure>
+</body>
+</html>
