@@ -1,5 +1,5 @@
 ---
-title: "Rust 协程与异步 I/O：一次 TCP 读取如何暂停和恢复"
+title: "Rust 协程与异步 I/O"
 date: 2026-12-12
 tags: ["Rust", "Tokio", "异步 I/O", "Linux"]
 description: "用分两段到达的 TCP 帧头串起 Rust Future、Tokio 调度与 Linux epoll，并对比阻塞线程池和 io_uring 的完成通知。"
