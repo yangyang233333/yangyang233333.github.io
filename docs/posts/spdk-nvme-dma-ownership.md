@@ -6,34 +6,32 @@ tags: ["SPDK", "NVMe", "DMA", "PCIe"]
 categories: ["技术"]
 ---
 
-CPU 和 SSD 靠队列交接命令，靠完成回调确定何时能复用 DMA 缓冲区。
+从一次 NVMe 读写看懂 SQ、CQ 和两个门铃，以及 DMA 缓冲区何时能复用。
 
-`spdk_nvme_ns_cmd_write()` 返回 0，能马上把原缓冲区填成下一笔数据吗？不能。0 表示 SPDK 接下了请求，控制器甚至可能还没看见命令。**队列有没有空位，和控制器还用不用这块数据，是两个不同的问题。**
+`spdk_nvme_ns_cmd_write()` 返回 `0`，能把原缓冲区改成下一笔的数据吗？不能。`0` 只表示 SPDK 接下了请求，控制器可能还没取走命令。**SQ 槽腾空和 DMA 缓冲区可复用，是两件事。**
 
-## 1. 两个环和一块数据缓冲区
+## 1. 两个环和一块数据缓冲区 {#1}
 
-以 SPDK v25.09 的本地 PCIe NVMe 轮询路径为例：应用直接读写一个 namespace（按逻辑块寻址的存储空间），提交队列、完成队列和数据都放在主机内存中。这里的「共享」指 CPU 和设备能访问同一片内存，不是多个进程共用一把锁。NVMe-oF 和把队列放在控制器内存（CMB）里的情形不在此例。
+以下以 SPDK v25.09 的本地 PCIe NVMe 轮询路径为例。应用读写的是 namespace，也就是按逻辑块寻址的存储空间。提交队列（SQ）、完成队列（CQ）和数据缓冲区都在主机内存中；这里不讨论 NVMe-oF 或放在控制器内存（CMB）里的队列。
 
-一个 I/O 队列对（qpair）有两个环。把应用的缓冲区也放进来，正常运行时每处内存的读写方向就清楚了：
+一个 I/O 队列对（qpair）包含 SQ 和 CQ。两个环都在主机内存里，但写入的一方不同：
 
 | 主机内存 | CPU 做什么 | SSD 控制器做什么 |
 | --- | --- | --- |
-| 提交队列 SQ | 写 64 B 命令（SQE） | 通过 DMA 取命令 |
-| 完成队列 CQ | 轮询并读取 16 B 完成项（CQE） | 通过 DMA 写完成项 |
-| 写盘的缓冲区 | 提交前填好源数据 | 通过 DMA 读源数据 |
-| 读盘的缓冲区 | 成功完成后读结果 | 通过 DMA 写入结果 |
+| 提交队列 SQ | 写 64 B 命令（SQE） | 通过 DMA 读取命令 |
+| 完成队列 CQ | 轮询并读取 16 B 完成项（CQE） | 通过 DMA 写入完成项 |
+| 写盘缓冲区 | 提交前填好待写数据 | 通过 DMA 读取数据 |
+| 读盘缓冲区 | 成功完成后读取结果 | 通过 DMA 写入数据 |
 
-两个门铃都是主机写给控制器的：**SQ Tail Doorbell 通知有新命令可取，CQ Head Doorbell 把已消费的 CQ 槽归还给控制器。** 门铃传的是新的队列索引，不是条数，也不携带命令、完成项或数据。新通知的范围从上次通告的索引开始，沿环到新索引为止，不含新索引指向的槽。
+建队列时，SPDK 交给控制器的是两个环的设备地址和深度，不是软件 qpair 对象。每笔 I/O 再用 PRP（页地址）或 SGL（分段描述符）指出缓冲区在哪。CPU 用进程虚拟地址，设备用 DMA 地址；启用 IOMMU 时，设备发出的 IOVA 由 IOMMU 翻译成主机物理地址。IOVA 就算和进程指针数值一样，也不是同一种地址。
 
-建队列时，SPDK 把两个环的设备地址和深度告诉控制器，不会把整个软件 qpair 对象交给它。每笔命令再用 PRP（页地址）或 SGL（分段描述符）指明自己的数据在哪。CPU 代码拿的是进程虚拟地址；设备用的是 DMA 地址。启用 IOMMU 时，硬件把设备发出的 I/O 虚拟地址（IOVA）翻译成主机物理地址；即使 IOVA 和进程指针数值相同，它们也不是同一种地址。
+应用可以用 `spdk_zmalloc(..., SPDK_MALLOC_DMA)` 分配 DMA 内存，但**分配了多少，不等于命令传输多少**。比如分配 4 KiB，命令只读一个 512 B 的逻辑块且不传额外元数据，控制器就只写 512 B。读回的字节在数据缓冲区里，不在那 16 B 的 CQE 里。
 
-应用可以用 `spdk_zmalloc(..., SPDK_MALLOC_DMA)` 获得满足 DMA 要求的内存，并在请求期间保持页面和映射有效。比如已经分配了 4 KiB，但命令只读一个 512 B 的逻辑块，且没有额外元数据，设备只向缓冲区写 512 B。**分配大小不是传输长度，读回的数据也不在那 16 B 的 CQE 里。**
+## 2. 提交队列与 SQ 尾门铃 {#2-sq}
 
-## 2. 提交队列与 SQ 尾门铃
+以写 A 缓冲区为例。应用先填好 A，SPDK 再分配命令标识 `CID`，把逻辑块地址、块数和数据指针写进 SQE，放到 `SQ[sq_tail]`。如果写的是槽 `0`，`sq_tail` 就推进到 `1`，指向下一个待填的槽。
 
-假设要把缓冲区 A 写到盘上。CPU 先填好 A；SPDK 分配命令标识 `CID`，写好起始逻辑块、块数和数据指针，再把命令复制到 `SQ[sq_tail]`。如果刚写的是 0 号槽，新的 `sq_tail` 就是 1，指向下一个待填的位置。
-
-主机写 **SQ Tail Doorbell（提交队列尾门铃）**，把新的 `sq_tail` 通知控制器。上例尾指针从 `0` 走到 `1`，提交的是槽 `0`，不含槽 `1`。普通 PCIe 路径下，SPDK 的 `nvme_pcie_qpair_ring_sq_doorbell()` 先执行写屏障，再通过 MMIO 写设备寄存器（位于 PCIe BAR）：
+**SQ Tail Doorbell（提交队列尾门铃）告诉控制器：有新命令可以取了。** 门铃写的是新尾索引，不是新增条数。`0 → 1` 发布槽 `0`，不含槽 `1`；回绕时也按环形顺序解释。普通 PCIe 路径下，`nvme_pcie_qpair_ring_sq_doorbell()` 先做写屏障，再通过 MMIO 写 PCIe BAR 中的寄存器：
 
 ```c
 spdk_wmb();
@@ -42,21 +40,23 @@ g_thread_mmio_ctrlr = pctrlr;
 spdk_mmio_write_4(pqpair->sq_tdbl, pqpair->sq_tail);
 ```
 
-写屏障保证之前写好的 SQE、地址列表和写盘数据先于门铃对控制器可见。
+写屏障保证此前的 SQE、地址列表和待写数据先于门铃对控制器可见。控制器沿自己的 SQ 头取到新尾之前，再按 SQE 给的地址 DMA 读 A。若是读盘，提交步骤相同，控制器改为往 A 里 DMA 写。
 
-控制器看到尾指针前进，就从自己的 SQ 头取命令，直到新尾指针之前，再按命令里的地址对 A 发起 DMA 读。如果换成读盘，提交步骤不变，只是控制器改为向 A 发起 DMA 写。启用 `delay_cmd_submit` 时，SPDK 还可以攒几条命令，等轮询时再敲一次门铃；应用从提交成功起就得保留缓冲区，不能等门铃响了才算数。
+启用 `delay_cmd_submit` 时，SPDK 可以先攒命令，等轮询时再一起通知控制器。缓冲区从提交成功起就要留着，不是从敲门铃那一刻才开始。
 
-## 3. 完成队列与相位位
+## 3. 完成队列与相位位 {#3}
 
-一次读盘怎么知道数据到齐了？控制器先完成这条命令的数据传输，再往 CQ 的下一个空槽写完成项。应用调用 `spdk_nvme_qpair_process_completions()`，驱动查看主机内存里的 `CQ[cq_head]`。
+控制器完成数据传输后，把结果状态写进 CQ 的下一个空槽。主机怎么知道那里是刚写的 CQE，而不是上一圈留下的内容？
 
 ![一次 NVMe 读：CPU 敲 SQ 尾门铃后，SSD 依次读命令、写数据、写完成项；CPU 检查完成再归还 CQ 空间](/images/spdk-nvme/ownership.png)
 
-图中时间从上往下，箭头从发起访问的一方指向目标。例如「DMA 读 SQ 命令」由 SSD 发起，取回的命令则从主机内存流向 SSD。
+图中时间从上往下，箭头表示哪一方发起访问。例如「DMA 读 SQ 命令」由 SSD 发起，命令字节则从主机内存流向 SSD。
 
-槽里可能还留着上一圈的内容。区别新旧的是 **Phase Tag（P）**：初始化时各槽的 P 都是 0，SPDK 第一圈等 1。假设 CQ 有 4 个槽，CPU 消费完 3 号槽回到 0 号时，期望值翻成 0。如果 0 号槽还留着旧的 `1`，主机就不会把它当成新完成项。如果控制器已经重写了这个槽，新 `0` 就能直接匹配。控制器只更新它写入的槽，CPU 不用清槽。
+### 3.1 相位翻转的作用 {#phase-tag-benefits}
 
-SPDK v25.09 的 `nvme_pcie_qpair_process_completions()` 确认当前槽有新完成项后，才运行下面的代码推进读指针：
+**控制器写 CQE 的 Phase Tag（P）；SPDK 为当前读位置保存一个「期望 P」。** NVMe 规定控制器首次向槽写入完成项时使用 P=`1`。SPDK 重置 qpair 时就把各槽的 P 清为 `0`，把软件期望值设为 `1`，这样未写过的槽不会匹配。控制器写指针每回绕一次就换一个 P；主机按自己的读指针翻转，两边不必同时回绕。
+
+假设 CQ 有 4 个槽。主机消费完槽 `3`，下一次要检查槽 `0`，这时把期望 P 翻成 `0`。如果槽 `0` 还是第一圈留下的 `1`，就不读；如果控制器已经写了本圈新的 `0`，就消费。SPDK 在 `nvme_pcie_qpair_process_completions()` 中这样推进：
 
 ```c
 if (spdk_unlikely(++pqpair->cq_head == pqpair->num_entries)) {
@@ -65,29 +65,13 @@ if (spdk_unlikely(++pqpair->cq_head == pqpair->num_entries)) {
 }
 ```
 
-`++cq_head` 达到队列深度时，读指针回到 0。取反的是 **SPDK 自己保存的期望 P**（`pqpair->flags.phase`），不是完成项里的 `cpl->status.p`。这一圈可以分多次轮询消费，只有读指针回绕才翻转。
+翻的是软件字段 `pqpair->flags.phase`，不是 `cpl->status.p`。**整圈可以分多次轮询，只有 `cq_head` 从末槽回到槽 `0` 才翻转。**
 
-如果控制器分几次写一个 CQE，NVMe 要求包含新 P 的那次写在最后。SPDK 按架构保证看见匹配的 P 后，再使用本条完成信息；例如 v25.09 的 AArch64 路径在这里有 `dmb oshld`。**P 匹配只说明这是一条新完成项，不代表读写成功。** 驱动用 `CID` 找到请求，应用在完成回调里检查状态，成功才使用读回的数据。
+如果用固定有效位，控制器每次置 `1`，主机消费后还得清成 `0`，否则下次会认成新条目。相位翻转省了主机清槽的写操作：正常运行时，控制器写 CQE，主机只读 CQE。在主机内存里比标记、不读设备寄存器，并不是翻转独有的好处。一个 bit 足够的前提是控制器不能覆盖主机尚未归还的槽：主机眼前只需分辨上一圈的旧值和这一圈的新值。
 
-SPDK 消费一批 CQE、推进 `cq_head` 后，把新头指针写到 **CQ Head Doorbell（完成队列头门铃）**。例如头指针从 `0` 走到 `2`，主机把槽 `0` 和 `1` 归还给控制器写后续完成项。槽 `2` 是下一个待检查的槽，不在这次归还范围内。`nvme_pcie_qpair_ring_cq_doorbell()` 的普通 MMIO 路径写的是：
+### 3.2 CQ 忙轮询 {#cq-busy-polling}
 
-```c
-spdk_mmio_write_4(pqpair->cq_hdbl, pqpair->cq_head);
-```
-
-这次写入只归还槽位，不触发数据传输，也不是控制器通知主机 I/O 完成。如果应用一直不轮询，这个模式下就不会收到回调；CQ 若没有空槽，控制器也不能覆盖未消费的完成项。
-
-### 1. 相位翻转的作用 {#phase-tag-benefits}
-
-**主机读完不用清槽。** 假设用一个固定的有效位，控制器写完就置 `1`，主机读完就得清成 `0`。否则下一圈回到同一个槽，旧的 `1` 还会被当成新完成项。用相位位时，第二圈只认 `0`，上一圈的 `1` 留着就行。正常运行时，控制器写 CQE，主机读 CQE，不用双方轮流写同一个槽。
-
-**轮询不必读设备寄存器。** 标记就在主机内存里的 CQE 中，固定有效位也能这样检查；翻转额外省的是清零。
-
-**一个 bit 够用，前提是控制器不能覆盖主机还没归还的槽。** 双方都按环的顺序推进，所以主机只需要分辨眼前这个槽里是上一圈留下的，还是本圈刚写的，两者的 P 恰好相反。若允许覆盖未读的槽，覆盖一次就会丢完成项，而隔两圈连 P 都会重复。
-
-### 2. CQ 忙轮询 {#cq-busy-polling}
-
-在本地 PCIe NVMe 的轮询模式下，**SPDK 反复检查的是主机内存里 `CQ[cq_head]` 的 P 位**。控制器用 DMA 写入新的 CQE，驱动用下面的判断区分新旧。不读门铃，也不靠查看数据缓冲区来判断 I/O 完成。
+**反复检查的是主机内存中 `CQ[cq_head]` 的 P 位**，不是读门铃寄存器，也不是看数据缓冲区变没变。SPDK v25.09 的核心判断是：
 
 ```c
 cpl = &pqpair->cpl[pqpair->cq_head];
@@ -97,9 +81,11 @@ if (!next_is_valid && cpl->status.p != pqpair->flags.phase) {
 }
 ```
 
-`next_is_valid` 表示同一次调用中，前一轮循环已提前确认当前槽有新完成项，本轮不用再比 P。否则就比较 P：匹配则消费并推进 `cq_head`；不匹配则结束本次扫描。驱动不会跳过这个槽，下次调用还是从这里检查。
+同一次调用里，上一轮循环可能已经提前比过这个槽的 P，这时 `next_is_valid` 为真，不用再比。预判跨过环尾时，用的是翻转后的期望 P。没有通过预判，就按上面的代码检查：P 不匹配则结束本次扫描，不跳过这个槽，下次还是从这里查。P 匹配只说明**有一条新完成项**，不等于 I/O 成功。
 
-**忙等发生在调用方。** 单次 `spdk_nvme_qpair_process_completions()` 没看到新完成项就返回，不会等控制器把它写出来。`hello_world` 的外层循环不睡眠，也不等中断，而是反复调用这个函数：
+控制器若把一个 CQE 分几次写，包含新 P 的那次写必须放在最后。驱动按 CPU 架构安排读顺序，例如 v25.09 的 AArch64 路径使用 `dmb oshld`；随后用 `CID` 找请求并走完成路径。应用在回调里检查状态，读成功才使用数据。
+
+单次 `spdk_nvme_qpair_process_completions()` 找不到新的 CQE 就返回，不会原地等控制器。**忙等在调用方的外层。** `hello_world` 的原例是一直重试，直到读完成回调设置 `sequence.is_completed`：
 
 ```c
 while (!sequence.is_completed) {
@@ -107,9 +93,15 @@ while (!sequence.is_completed) {
 }
 ```
 
-### 3. CQ 门铃的更新时机 {#cq-doorbell-batch}
+### 3.3 CQ 门铃的更新时机 {#cq-doorbell-batch}
 
-**一次轮询只要消费了至少一个 CQE，就在扫描结束后调用一次 CQ 头门铃函数，不用凑满。** 扫描遇到没有新完成项的槽，或达到本次处理上限（`++num_completions == max_completions`），就退出。下面是退出后的门铃分支（省略 `else`）：
+**CQ Head Doorbell（完成队列头门铃）告诉控制器：到新头之前的 CQ 槽都已消费，可以复用。** 比如 `cq_head` 从 `0` 推到 `2`，归还的是槽 `0` 和 `1`，不含下一次要检查的槽 `2`。门铃不通知主机 I/O 完成，也不会搬运数据。普通路径把新头索引写进设备寄存器：
+
+```c
+spdk_mmio_write_4(pqpair->cq_hdbl, pqpair->cq_head);
+```
+
+那么要处理几个 CQE 才写？**有 1 个就够。** 一次轮询扫到第一个没有新 CQE 的槽，或碰到 `++num_completions == max_completions`，就停止。循环结束后只要处理了至少一条，就调用一次门铃函数；处理 `0` 条就不写 CQ 头门铃。下面是 v25.09 退出扫描后的分支，省略 `else`：
 
 ```c
 if (num_completions > 0) {
@@ -118,7 +110,7 @@ if (num_completions > 0) {
 }
 ```
 
-**上限不是敲门铃的门槛。** SPDK v25.09 构造 PCIe qpair 时，用 CQ 槽数除以 4（整数除法），再把结果限制在 `1` 到 `128`：
+**上限不是门槛。** 构造 PCIe qpair 时，SPDK 用 CQ 深度除以 `4`（整数除法），再把结果限制到 `[1, 128]`：
 
 ```c
 pqpair->max_completions_cap = pqpair->num_entries / 4;
@@ -126,45 +118,53 @@ pqpair->max_completions_cap = spdk_max(pqpair->max_completions_cap, NVME_MIN_COM
 pqpair->max_completions_cap = spdk_min(pqpair->max_completions_cap, NVME_MAX_COMPLETIONS);
 ```
 
-调用方传 `max_completions = 0`，这条路径就用内部上限；传非零值，则取两者中较小的一个。例如 CQ 有 256 个槽，传 `0` 时每轮最多处理 64 条。如果本次只有 3 条可读，就消费 3 条后更新一次门铃；有 100 条连续可读，就先消费 64 条，剩下 36 条留给后续轮询。消费数为 0 时，不更新 CQ 头门铃。
+调用方传 `max_completions = 0` 时使用内部上限；传非零则取两者较小值。比如深度 `256`、传 `0` 时，一次最多处理 `64` 条。当前可连续消费 `3` 条就消费 `3` 条之后写一次；有 `100` 条就处理 `64` 条之后写一次，剩下 `36` 条留待下次。应用若一直不 poll，既不会收到回调，也不会归还 CQ 槽；控制器不能覆盖还没归还的条目。
 
-普通路径每次调用门铃函数会发一次 MMIO 写。启用 shadow doorbell 时，SPDK 先更新内存里的影子门铃，再用控制器设置的 `EventIdx` 判断这次推进是否需要额外敲一次 MMIO 门铃。
+上面的「写一次」说的是普通 MMIO 路径。启用 shadow doorbell 时，函数先写主机内存里的影子门铃，再根据控制器设置的 `EventIdx` 决定是否还要发一次 MMIO 写。
 
-## 4. 队列槽位与缓冲区的回收
+## 4. 队列槽位与缓冲区的回收 {#4}
 
-最容易混淆的两个字段，在 `nvme_pcie_qpair_process_completions()` 里恰好挨在一起：
+同一条 CQE 里的两个字段，很容易被混成一件事：
 
 ```c
 tr = &pqpair->tr[cpl->cid];
 pqpair->sq_head = cpl->sqhd;
 ```
 
-第一行用 `CID` 在当前 qpair 找到**哪条命令完成**；第二行用 `SQHD` 记录**控制器已经取走哪些 SQE**。`SQHD` 是控制器生成这条 CQE 时的 SQ 头位置，不是最后一笔已完成的 I/O 编号。
+`CID` 说明**哪条命令完成**，从当前 qpair 的 tracker 表找到请求。`SQHD` 则是控制器生成这条 CQE 时的 SQ 头位置，说明**哪些 SQE 已被取走**，不是最后一个已完成命令的编号。
 
-假设同一 SQ 的 0、1 号槽依次提交了两笔互不依赖的写 A、B，各有自己的缓冲区。控制器取走两条命令，但 B 先完成。此时一条 `CID=B, SQHD=2` 的完成项完全合法。它给出三个不同的回收条件：
+假设槽 `0` 和槽 `1` 放了两笔互不依赖的写 A、B，控制器取走两条命令，但 B 先完成。主机收到 `CID=B, SQHD=2`，这时有三种不同的回收条件：
 
-- **SQ 槽位：**头指针已经越过 0、1 号槽，主机知道这两个命令描述符已被取走。下次 SQ 尾指针绕回来，可以覆盖它们，不必等 A 完成。
-- **数据缓冲区：**B 的最终回调表示设备不再用 B，A 却仍在途。此时若用下一笔数据覆盖 A，控制器可能把它写入原本留给 A 的逻辑块。A 如有单独的 PRP 列表，也不能因为 SQ 槽位空了就提前回收。
-- **CQ 槽位：**装着 B 完成项的槽，要到主机用 CQ 头门铃报告已消费后，控制器才能复用。
+- **SQ 槽：**控制器已取走槽 `0` 和槽 `1` 的 SQE；主机下次绕回来就可覆盖，不必等 A 完成。
+- **数据缓冲区：**B 的最终回调到达后可以复用 B，A 还不能动。此时覆盖 A，控制器可能把新内容写进原本留给 A 的逻辑块。A 的 PRP 列表若也需要被设备访问，同样不能提前回收。
+- **CQ 槽：**装着 B 的 CQE 的槽，要等主机用 CQ 头门铃报告已消费，控制器才可重新使用。
 
-对应用来说，**原请求的最终回调**才表示设备已用完缓冲区。从提交成功到该回调，不要改写、释放或撤销这段内存的 DMA 映射，也不要提前读出读盘结果。若 SPDK 把请求拆成多条硬件命令，`nvme_cb_complete_child()` 会等所有子请求完成才通知父请求。最终读失败时可以回收缓冲区，但不能把其中的字节当作有效结果。
+认准**原请求的最终回调**。从提交成功到最终回调前，不要改写、释放缓冲区、撤销其 DMA 映射，或提前读取读盘结果。SPDK 如果把一笔请求拆成多条硬件命令，`nvme_cb_complete_child()` 会等所有子请求完成才通知父请求。最终读失败也能回收缓冲区，但不能把里面的字节当成有效数据。
 
-## 5. 缓存一致性与线程交接
+## 5. 缓存一致性与线程交接 {#5}
 
-在常见支持一致性 DMA 的 x86 服务器上，写盘前应用不必逐条刷 CPU cache line，读盘后也不必手动失效缓存。平台负责让 CPU 和设备看到彼此的写入；写屏障负责先后顺序；请求回调才告诉应用何时拿回这段内存。缓存一致性不会让整块 4 KiB 的 DMA 变成一次原子操作。读盘未完成就去读目标缓冲区，仍有可能看到一部分新数据、一部分旧数据。非一致性平台还需要平台相应的缓存维护，不能照搬 x86 的做法；`volatile` 也不能代替这些约定。
+### 5.1 一致性与缓冲区交接
 
-同一 I/O qpair 在同一时刻只由一个线程操作，包括提交和轮询。这解决的是 CPU 线程之间对队列的竞争，不会替业务线程保护缓冲区。例如让线程甲独占 qpair，负责提交和轮询。读成功后，甲在回调中通过有同步语义的消息队列把缓冲区交给线程乙解析；乙用完才还池。**回调结束了设备对缓冲区的使用，没有结束下游消费者的使用。**
+在常见支持一致性 DMA 的 x86 服务器上，应用不必逐条刷写盘数据的 cache line，也不必在读盘完成后手动失效缓存。缓存一致性处理的是 CPU 和设备能否看到彼此的写入；屏障处理的是访问顺序；回调确定的是何时能拿回缓冲区。**一致性不让整块 DMA 变成原子操作。** 提前读 4 KiB 的目标缓冲区，仍可能拿到一部分新数据、一部分旧数据。非一致性平台需要相应的缓存维护，`volatile` 也不能替代这些约定。
 
-写盘还要区分另一条边界：普通写成功回调后，主机可以复用源缓冲区。如果设备启用了易失写缓存，这并不单独保证掉电不丢数据；需要持久化保证时，要看写命令的 FUA（Force Unit Access）或后续 Flush 的语义。
+同一个 I/O qpair 同一时刻只由一个线程操作，提交和轮询都算。比如线程甲独占 qpair，读成功后在回调里通过有同步语义的消息队列把缓冲区交给线程乙；等乙解析完才能还池。回调结束的是**设备对这块内存的使用**，不是其他 CPU 线程对它的使用。
 
-## 参考资料
+写请求还要区分复用和持久化。写成功回调后，源缓冲区可以复用；设备如果开了易失写缓存，这不等于现在掉电数据也不丢。需要持久化保证时，看写命令的 FUA（Force Unit Access）或后续 Flush 的语义。
+
+### 5.2 轮询线程的绑核与超线程
+
+**同一个 qpair 不能被多个线程并发操作，但不要求关闭超线程（SMT）。** 性能上，先让 poll 线程、NVMe 设备和 DMA 内存尽量在同一个 NUMA 节点。测低延迟时，先让每个 poll 线程占用一个不同的物理核，并把普通任务和中断移开。绑到一个逻辑 CPU 不等于独占物理核：如果同核的另一个逻辑 CPU 在跑重负载，仍会争用执行资源和缓存。
+
+SPDK 26.01 的官方 NVMe bdev 压测打开了 SMT；AMD EPYC 9005 调优指南则建议延迟敏感的 poll 部署关闭 SMT。这并不矛盾。先保留 SMT，但把 poll 核的同核逻辑 CPU 留空；需要更强的隔离时，再用相同的核数、qpair、队列深度和负载对比关闭 SMT 的结果，分别看 IOPS 和 P99.9/P99.99。不要把相同物理核上的两个 poll 线程当成两个独立物理核来算。
+
+## 参考资料 {#_1}
 
 - [NVM Express Base Specification 2.3：§3.3.1 队列操作、§4.2 完成项格式及 Phase Tag](https://nvmexpress.org/wp-content/uploads/NVM-Express-Base-Specification-Revision-2.3-2025.08.01-Ratified.pdf)
 - [NVMe over PCIe Transport 1.2：§3.4.1 命令处理、§3.4.2 资源回收](https://nvmexpress.org/wp-content/uploads/NVM-Express-PCI-Express-Transport-Specification-Revision-1.2-2025.03.11-Ratified.pdf)
-- [SPDK v25.09：SQ 提交、CQ 轮询和 tracker](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L659-L701)；[期望 P 的比较与翻转](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L922-L955)；[完成路径（含批量归还 CQ 槽位）](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L919-L987)
-- [SPDK v25.09：SQ 尾门铃与写屏障](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L248-L275)；[CQ 头门铃](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L277-L297)
-- [SPDK v25.09：CQ 批量上限的计算](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L149-L157)；[上下限常量](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L9-L14)；[本次轮询上限与门铃条件](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L910-L982)；[影子门铃与 EventIdx](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L217-L245)
-- [SPDK v25.09：完成队列的非阻塞轮询接口](https://github.com/spdk/spdk/blob/v25.09/include/spdk/nvme.h#L2154-L2180)；[hello_world 的外层忙轮询](https://github.com/spdk/spdk/blob/v25.09/examples/nvme/hello_world/hello_world.c#L274-L282)
+- [SPDK v25.09：SQ 提交路径](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L659-L701)；[SQ 尾门铃与写屏障](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L248-L275)；[CQ 头门铃](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L277-L298)
+- [SPDK v25.09：CQ 相位初始化](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L39-L57)；[P 比较、回绕翻转、完成处理和批量归还](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L910-L982)；[非阻塞接口](https://github.com/spdk/spdk/blob/v25.09/include/spdk/nvme.h#L2154-L2180)；[hello_world 的外层忙循环](https://github.com/spdk/spdk/blob/v25.09/examples/nvme/hello_world/hello_world.c#L274-L282)
+- [SPDK v25.09：批量上限计算](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L149-L157)；[上下限常量](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L9-L14)；[影子门铃与 EventIdx](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L217-L245)
 - [SPDK v25.09：子请求完成回调](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_internal.h#L1660-L1676)；[hello_world 的读写回调与缓冲区回收](https://github.com/spdk/spdk/blob/v25.09/examples/nvme/hello_world/hello_world.c#L68-L138)
 - [SPDK：用户态 DMA 和地址映射](https://spdk.io/doc/memory.html)；[NVMe 驱动的队列与线程模型](https://spdk.io/doc/nvme.html)
 - [Linux 内核：DMA 地址、缓存一致性与内存屏障](https://docs.kernel.org/core-api/dma-api-howto.html)；[NVM Command Set 1.2：Write、FUA 与 Flush](https://nvmexpress.org/wp-content/uploads/NVM-Express-NVM-Command-Set-Specification-Revision-1.2-2025.08.01-Ratified.pdf)
+- [SPDK：NUMA 与 CPU 亲和性](https://spdk.io/doc/numa_guidelines.html)；[SPDK 26.01 NVMe Bdev Performance Report：表 2 的 SMT 配置](https://review.spdk.io/download/performance-reports/SPDK_nvme_bdev_perf_report_amd_2601.pdf)；[AMD EPYC 9005 SPDK 调优指南：§8.5 SMT 与轮询](https://docs.amd.com/api/khub/documents/3aJzjC1DYNg6C~AA98tr5g/content)；[Linux 内核：CPU、IRQ 与 SMT 隔离](https://docs.kernel.org/admin-guide/cpu-isolation.html)
