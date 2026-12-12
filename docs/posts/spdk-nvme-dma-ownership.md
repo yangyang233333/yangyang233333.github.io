@@ -60,6 +60,33 @@ if (spdk_unlikely(++pqpair->cq_head == pqpair->num_entries)) {
 
 SPDK 消费一批 CQE 后，把新的 `cq_head` 写到 **CQ Head Doorbell**。这次门铃的意思是「这些完成项我读完了，你可以覆盖这些槽位」，不是「请开始传数据」。如果应用一直不轮询，这个模式下就不会收到回调；CQ 若没有空槽，控制器也不能覆盖未消费的完成项。
 
+### 1. 相位翻转的作用 {#phase-tag-benefits}
+
+**主机读完不用清槽。** 假设用一个固定的有效位，控制器写完就置 `1`，主机读完就得清成 `0`。否则下一圈回到同一个槽，旧的 `1` 还会被当成新完成项。用相位位时，第二圈只认 `0`，上一圈的 `1` 留着就行。正常运行时，控制器写 CQE，主机读 CQE，不用双方轮流写同一个槽。
+
+**轮询不必读设备寄存器。** 标记就在 CQE 里，这一点固定有效位也能做到；翻转还省掉了清零。SPDK 直接看 `cq_head` 指向的槽：
+
+```c
+cpl = &pqpair->cpl[pqpair->cq_head];
+
+if (!next_is_valid && cpl->status.p != pqpair->flags.phase) {
+    break;
+}
+```
+
+`next_is_valid` 表示上一次循环已提前确认这个槽里有新完成项。若还没确认，且 P 不匹配，循环就在这里停下。还槽发生在循环之后：
+
+```c
+if (num_completions > 0) {
+    pqpair->stat->completions += num_completions;
+    nvme_pcie_qpair_ring_cq_doorbell(qpair);
+}
+```
+
+只有读到了新完成项，SPDK 才在这里调用门铃函数。普通门铃路径由主机用 `spdk_mmio_write_4()` 把新 `cq_head` 写到设备寄存器。这次写入只为归还已读的槽。
+
+**一个 bit 够用，前提是控制器不能覆盖主机还没归还的槽。** 双方都按环的顺序推进，所以主机只需要分辨眼前这个槽里是上一圈留下的，还是本圈刚写的，两者的 P 恰好相反。若允许覆盖未读的槽，覆盖一次就会丢完成项，而隔两圈连 P 都会重复。
+
 ## 4. 队列槽位与缓冲区的回收
 
 最容易混淆的两个字段，在 `nvme_pcie_qpair_process_completions()` 里恰好挨在一起：
@@ -91,7 +118,7 @@ pqpair->sq_head = cpl->sqhd;
 
 - [NVM Express Base Specification 2.3：§3.3.1 队列操作、§4.2 完成项格式及 Phase Tag](https://nvmexpress.org/wp-content/uploads/NVM-Express-Base-Specification-Revision-2.3-2025.08.01-Ratified.pdf)
 - [NVMe over PCIe Transport 1.2：§3.4.1 命令处理、§3.4.2 资源回收](https://nvmexpress.org/wp-content/uploads/NVM-Express-PCI-Express-Transport-Specification-Revision-1.2-2025.03.11-Ratified.pdf)
-- [SPDK v25.09：SQ 提交、CQ 轮询和 tracker](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L659-L701)；[期望 P 的比较与翻转](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L922-L955)；[完成路径](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L919-L987)；[两道门铃与写屏障](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L248-L297)
+- [SPDK v25.09：SQ 提交、CQ 轮询和 tracker](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L659-L701)；[期望 P 的比较与翻转](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L922-L955)；[完成路径（含批量归还 CQ 槽位）](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_common.c#L919-L987)；[两道门铃与写屏障](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_pcie_internal.h#L248-L297)
 - [SPDK v25.09：子请求完成回调](https://github.com/spdk/spdk/blob/v25.09/lib/nvme/nvme_internal.h#L1660-L1676)；[hello_world 的读写回调与缓冲区回收](https://github.com/spdk/spdk/blob/v25.09/examples/nvme/hello_world/hello_world.c#L68-L138)
 - [SPDK：用户态 DMA 和地址映射](https://spdk.io/doc/memory.html)；[NVMe 驱动的队列与线程模型](https://spdk.io/doc/nvme.html)
 - [Linux 内核：DMA 地址、缓存一致性与内存屏障](https://docs.kernel.org/core-api/dma-api-howto.html)；[NVM Command Set 1.2：Write、FUA 与 Flush](https://nvmexpress.org/wp-content/uploads/NVM-Express-NVM-Command-Set-Specification-Revision-1.2-2025.08.01-Ratified.pdf)
