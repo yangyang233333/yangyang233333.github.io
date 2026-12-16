@@ -1,354 +1,307 @@
 ---
-title: "MFlashKV：面向高性能稀疏注意力服务的模型与存储协同设计"
+title: "[arXiv] MFlashKV：稀疏注意力如何提前两层选出要读的 KV"
 date: 2026-12-08T00:23:00+08:00
 draft: false
-description: "解读 MFlashKV 如何用两层前瞻选择、学习型索引压缩、全局 LRU 缓存和 GPU 直驱跨节点 NVMe，让稀疏注意力从 HBM–SSD 层级读取 KV。"
+description: "MFlashKV 提前两层确定稀疏注意力要读的 KV，把选块和跨节点 SSD 读取分别安排在前两层的计算期间。"
 tags: ["MFlashKV", "LLM", "KV Cache", "SSD", "GPU I/O", "论文阅读"]
 categories: ["系统设计"]
 ---
 
-MFlashKV 让稀疏注意力提前确定 KV 读取集合，把 SSD 读取藏进 HBM 缓存与模型计算窗口。
+MFlashKV 让模型提前两层选好要读的 KV，趁 GPU 计算时从远端 SSD 取回缺失的块。
 
 ## 1. 稀疏注意力基础
 
-LLM 推理分为 prefill 和 decode。Prefill 并行处理输入 token 并生成第一个输出 token，decode 再以自回归方式逐步生成后续 token。KV cache 保存历史 token 的 key 和 value，避免每一步重新计算，但完整注意力仍需要访问全部历史 KV，容量和带宽都会随上下文长度线性增长。
+代码智能体发起一次工具调用，模型就暂停生成。等工具返回结果，模型把新输入接到原来的上下文后，继续推理。暂停期间，原来的 KV Cache 仍得保留。
 
-稀疏注意力让每个 query 只访问上下文的一部分。论文从三个维度描述现有方案。
+稀疏注意力减少了每一步要读的数据，却未必减少要保存的数据。**这一步没选中的历史，下一个问题仍可能用到。**
 
-- **选择机制**从滑动窗口、attention sink 等静态模式，到不重新训练模型的打分或淘汰，再到与模型联合训练的学习型选择。
-- **选择粒度**可以是逐 token，也可以是连续 token 组成的固定大小 block。block 选择牺牲一部分粒度，换取更连续的内存访问和更低的选择开销。
-- **KV 表示**可以保留每个 token 的原始 KV，也可以沿序列维度压缩后再执行注意力。
+不同的稀疏注意力实现有三处区别：谁来选、一次选多大、选中后用什么数据计算。滑动窗口按位置取最近的 token，学习型索引器根据当前查询打分。选择单位可以是单个 token，也可以是连续的一块。注意力拿到的可以是逐个 token 的 KV，也可以是沿序列压缩过的表示。
 
-MiniMax-M4 与论文的目标模型采用 query-dependent 的学习型 block sparse attention。每个历史 token 的 KV 都要保留，选择器在每一步决定当前 query 要读取哪些 block。对于 agent 工作流，一次会话会跨多轮推理、工具调用和追加 prefill，KV 历史持续累积。
+MiniMax-M4 用学习型索引器按块选，主注意力仍使用块内每个 token 的 KV。索引回答“读哪几块”，主 KV 才是读回来做注意力计算的数据。
 
-论文在 DeepSWE traces 中测得单个会话的 KV cache 中位数为 5.48 GiB。按 Little’s law，一个两节点服务单元同时承载 1,700–4,000 个会话时，需要 9.4–21.9 TiB KV，而节点只有 4 TiB DRAM。SSD 的容量和每字节成本更适合保留完整历史，HBM 只保存当前工作集。
+在 DeepSWE 的会话记录中，单个会话的 KV 占用中位数为 5.48 GB。作者按会话到达率和停留时间估算，一个双节点服务单元会同时保有 1,700～4,000 个会话，需要 9.4～21.9 TB，而两个节点的主机内存合计只有 4 TB。
 
-现有 SSD 卸载方案通常在本地 SSD 上通过计算与 I/O 重叠隐藏读延迟。生产系统还需要跨节点的 disaggregated SSD pool，以支持多轮 agent、prefill–decode 分离和多节点 DP–EP 部署。读取集合依赖隐藏状态，存储系统必须尽早知道每一层将要读取的 block。
+把历史放到多台机器共享的 SSD 池，下一轮请求就能换一张 GPU 继续执行。但每层要读什么，取决于推理过程中才产生的隐藏状态。等这一层开始计算再去远端取数，GPU 就得等。
 
 ## 2. 动机
 
-论文在生产平台上分析了存储访问、索引器开销和前瞻选择，得到三个观察。
+作者在 68 层、3 万亿参数量级的 MiniMax-M4 上，分别测了远端读、索引扫描和提前选块的代价。
 
-### 1. 分布式 SSD 与小随机读
+### 2.1 分布式 SSD 与小块随机读 {#1-ssd}
 
-测试平台使用 3T 参数级 MiniMax-M4，68 层，三套 pipeline-parallel prefill 实例和一个多节点 decode 实例。32 块低延迟 NVMe SSD 分布在四个节点，通过 RoCEv2 组成存储池。
+一次读 4 KiB，跨节点后中位延迟约为本地的两倍。对一层注意力来说，更重要的是**最后一块什么时候到**。下表的远端读取都访问同一块 SSD，多块读统计的是整批完成时间。
 
-| 读取路径 | block 数 | P50 | P99 |
+| 读取方式 | 块数 | P50（微秒） | P99（微秒） |
 | --- | ---: | ---: | ---: |
-| 本地，fio，QD1 | 1 | 32.3 μs | 37.1 μs |
-| 远端，单次读取 | 1 | 65.6 μs | 82.4 μs |
-| 远端，批量读取 | 64 | 137.0 μs | 155.7 μs |
-| 远端，串行完成 | 16 | 802.1 μs | 825.6 μs |
+| 本地 fio，队列深度 1 | 1 | 32.3 | 37.1 |
+| 远端单次读 | 1 | 65.6 | 82.4 |
+| 远端批量读 | 64 | 137.0 | 155.7 |
+| 远端串行读 | 16 | 802.1 | 825.6 |
 
-远端单页读取的中位延迟约为本地的两倍。若由 CPU 驱动小随机读，还会增加命令组织、远端主机缓存和 GPU 同步开销。论文在 8 块本地 SSD 上测得，fio 以每块盘一个 job 时为 6.7 MIOPS，四个 job 时达到 20.6 MIOPS。MIOPS 表示每秒百万次 I/O，QD 表示队列深度。继续增加 job，CPU 从 27.8 个等效核心增加到 42.4 个，吞吐没有继续增长。
+串行取 16 块要 802.1 微秒，几乎够算完一个解码层（812 微秒）。一次提交 64 块，整批只要 137 微秒。摊到每块约 2.1 微秒，但等这批数据的注意力仍要等整批完成。
 
-稀疏注意力的 block 分散在历史中，单个 token 的 KV 只有 256 B，而 SSD 最小读取粒度是 4 KiB。读取一个 token 仍会传输整页，浪费 93.8% 的字节。16 个 block 串行完成的 P50 为 802.1 μs，接近一个 decode layer 的 812 μs。批量读取 64 个 block 的 P50 为 137.0 μs，摊到每个 block 是 2.1 μs。因此，读取必须尽早批量发起，并且在飞行期间不占用 CPU 或 GPU 计算资源。
+谁来发请求也有代价。在 8 块本地 SSD 上，fio 每盘开 4 个作业，4 KiB 随机读达到每秒 2,060 万次。作业数翻倍后，CPU 用量从相当于 27.8 个核升到 42.4 个核，吞吐不再增长。改由 GPU 发起，每盘一个作业就能达到合计每秒 2,820 万次。但如果让 GPU 线程提交后一直轮询完成队列，这些线程在读盘期间就没法用于模型计算。
 
-### 2. 索引器成为新的瓶颈
+### 2.2 索引扫描的开销 {#2_1}
 
-稀疏注意力只计算选中的 block，但 indexer 仍要扫描全部历史来选出 Top-k。它的扫描开销随历史长度和 batch size 增长，而 sparse attention 与 MoE 的计算增长较慢。
+注意力只计算选中的块，索引器却要扫描全部历史。上下文为 100 万 token 时，解码批大小从 2 增至 64、128，索引器占单层耗时的比例从 16% 升到 56%、63%。即使所需 KV 全在显存里，注意力也得等扫描结束。
 
-在 1M token 历史上，decode 时 indexer 占单层时间的比例从 batch size 2 的 16% 增长到 batch size 64 的 56% 和 batch size 128 的 63%。16K token 的 append prefill 在历史从 64K 增长到 1M 时，indexer 比例从 17% 增长到 66%。即使所有 KV 已经在 HBM，attention 仍要等扫描完成。
+索引还得占显存。每个请求只给主 KV 留 16K token 的缓存时，这部分约占 0.27 GiB。历史从 64K 增到 1M token，未经池化的 FP4 索引却从 0.30 GiB 涨到 4.78 GiB，占两者总量的比例从 53% 升至 95%。
 
-索引键也会占据 HBM。原始 FP16 index key 每层每 token 为 256 B。即使压成未池化的 FP4，每 token 每层仍需 72 B，其中包含 scale。历史从 64K 增长到 1M 时，索引键从每请求 0.30 GiB 增长到 4.78 GiB，在主 KV 只有 16K token 工作集时，占 KV HBM 的 53%–95%。
+### 2.3 不经训练就提前选块的代价 {#3}
 
-简单的 4× AvgPool 会缩短扫描，却把一个窗口内重要程度不同的 key 等权合并。在未适配的 MiniMax-M4 checkpoint 上，直接使用 AvgPool 后，RULER-32K multi-key retrieval accuracy 从 81.8% 降到 28.2%。因此索引压缩需要与模型一起学习。
+Janus 先拿较早的隐藏状态预测目标层会选哪些块，到目标层再选一次，补读漏掉的块。补读发生时，前面几层的计算已经结束，没法再用这些计算时间掩盖读延迟。
 
-### 3. 训练无关的前瞻会牺牲精度或暴露读延迟
+在 MiniMax-M4 上，直接把第 ℓ−2 层进入混合专家模块（MoE）前的状态交给第 ℓ 层原有的索引器，典型层会漏掉 16% 的目标块。如果不补读，直接按预测结果算注意力，RULER-32K 多键检索准确率会从 81.8% 降至 70.2%。
 
-注意力必须等所有需要的 KV 到达 HBM。选择和读取越早开始，越有机会隐藏远端 SSD 延迟。Janus 使用更早的 hidden state 预测目标层的 block，再由目标层重新选择并补读预测遗漏的 block。
-
-在 MiniMax-M4 上，使用 layer ℓ−1 的 pre-attention 状态、layer ℓ−2 的 pre-MoE 状态和 layer ℓ−2 的 pre-attention 状态时，典型层的遗漏率分别为 12.4%、16.0% 和 18.0%，最差层约为 47%–54%。若直接使用预测集合而不补读，RULER-32K multi-key accuracy 从 81.8% 降到 74.8%、70.2% 和 70.0%。补读会回到关键路径，抵消前瞻的收益。
-
-论文观察到，早期 hidden state 在目标层归一化后与目标层输入的余弦相似度为 0.85–0.90 以上。由此得到的方向是，让模型训练出“早期选择就是最终选择”，同时把选择和读取放进前面的计算窗口。
+不过，用目标层的参数做归一化后，早期隐藏状态与目标层输入的余弦相似度仍有 0.85，有时超过 0.90。作者据此改变了训练方式，让索引器学会用早期状态直接作出最终选择。
 
 ## 3. MFlashKV 概览
 
-MFlashKV 把模型、KV 表示、缓存规划和 I/O 传输放在同一条时间链路上设计。它不设置主机 DRAM KV 层，采用 HBM–SSD 两级层次。
+### 3.1 架构与请求生命周期 {#1_1}
 
-![MFlashKV 架构与单层 KV 读取路径](/images/mflashkv/mflashkv-architecture.png)
+MFlashKV 把完整的 KV 历史按 4 KiB 的块分散到多块 NVMe SSD 上。推理 GPU 的高带宽显存（HBM）保存活跃会话的完整压缩索引、固定驻留的 KV 和一部分近期用过的历史块。主机内存可以用来临时收发数据，但不再单独存一份会话历史。
 
-*论文图 6 的架构与单层读取路径截图，来源为 MFlashKV 论文第 10 页，版权归 MiniMax。*
+**预填充（Prefill）。** 新一轮输入到达，系统先查找能复用的前缀。预填充同时处理的请求少，能把这些请求的历史 KV 和压缩索引从 SSD 异步读到显存，再计算新增输入。计算结束后，新 KV 和索引异步写回 SSD。预填充 GPU 还会把下一步可能用到的历史块发给解码 GPU。
 
-### 1. 架构与请求生命周期
+**解码（Decode）。** 一张 GPU 同时处理的请求更多，不再搬入完整历史。每层的索引器给出块编号，缓存规划器把命中的块映射到显存槽位，给未命中的块预留位置。I/O 引擎只读缺失的块，把数据填进预留位置。
 
-服务 GPU 的 HBM 保存模型权重、运行时缓冲区、活动会话的完整压缩索引键、固定驻留的 sink 和 local KV block，以及一个跨请求、跨 offloaded layer 共享的 HBM cache pool。每个 offloaded layer 由三个 GPU 侧模块驱动。
+**会话暂停。** 解码期间，写满的 KV 块陆续写回 SSD。会话暂停后，系统等写回完成再回收它占用的显存。下次调用模型时，任一节点都能从共享存储池取回历史。
 
-1. **训练过的前瞻 indexer**从两层之前的 pre-MoE state 得到目标 layer 的最终 Top-k block IDs。
-2. **MFlashKV cache planner**对 block ID 去重，查询全局 HBM LRU，给 miss 预留 HBM slot，并生成 I/O 列表。
-3. **GPU-driven I/O engine**把 miss 按目标 SSD 分组，通过 RDMA 写入 NVMe submission queue，随后在目标 layer 使用前回收 completion queue 和 staging slot。
+### 3.2 单层时间预算与设计思路 {#2_2}
 
-完整 KV 历史以 4 KiB block 分条带存放在服务节点和存储节点的 NVMe SSD 上。服务 GPU 通过本地 RNIC loopback 或远端 RNIC 访问统一的 RDMA 接口。存储端只暴露注册过的 NVMe queue、doorbell 和有界 staging slot，数据路径不需要两端 CPU 为每个 I/O 工作。pinned host memory 只承担受控的 I/O staging，完整 KV 仍由 SSD 保存，主机 DRAM 不作为请求长期驻留的 KV 层。
+以第 32 层为例。第 30 层注意力算完，系统就拿到了第 32 层索引器需要的输入。此时第 30 层还剩一个 MoE，第 31 层还没开始。这段时间就是为第 32 层准备 KV 的预算。
 
-Prefill 的并发量较小，活动请求的完整 KV 可以放进 prefill HBM。请求到达时，运行时从 SSD pool 异步加载历史 KV 和压缩索引，执行完成后再异步写回新 KV，并用 prefill 的尾部选择预热 decode cache。
+![第 30 层运行 MoE 时为第 32 层选块和规划缓存，第 31 层计算期间读取缺失块，第 32 层注意力等数据就绪后开始。](../images/mflashkv/lookahead.png)
 
-Decode 同时处理更多请求，每一步都动态选择历史 block。因此 decode HBM 只保存每个会话的压缩索引和有限工作集。完成的 KV block 异步写回 SSD，暂停会话在写回完成后释放 HBM，后续 turn 可以在任意节点恢复。
+第 32 层的取数时序。根据 MiniMax 论文图 8 绘制，框宽不表示实测耗时。
 
-单个 decode layer ℓ 的读取顺序如下。
+**“两层前瞻”指输入来自两层之前，“一层半”指剩下的计算时间。** 对第 ℓ 层，可用时间等于第 ℓ−2 层的 MoE 耗时加上第 ℓ−1 层的整层耗时。
 
-1. layer ℓ−2 的 pre-MoE state 输入 layer ℓ 的 indexer，indexer 在 HBM 中扫描压缩 FP4 index。
-2. indexer 产生最终 Top-k IDs，attention 不再执行第二次选择。
-3. planner 去重 ID，区分 HBM hit 与 miss，并为 miss 预留 slot。
-4. I/O engine 把读命令写入目标 NVMe submission queue，敲响 doorbell 后立即返回。
-5. SSD 读取页面到 staging slot，layer ℓ−1 同时继续计算。
-6. finish 阶段检查 completion queue，把 staging slot 中的 4 KiB 页面搬到预留的 HBM slot。
-7. 所有服务该 layer 的 queue 都完成后，attention 读取已经就绪的 KV。
+一种足够的安排是，选块和缓存规划在前一段做完，从提交 SSD 读到数据进入显存则在后一段做完。两段之间的余量可以互相借用。即使超时，注意力也只会晚一点开始，不会少用任何一个选中的块。
 
-### 2. 单层时间预算与路线图
+## 4. 前瞻选择：为取数留出时间 {#4}
 
-两层前瞻为 layer ℓ 打开从 layer ℓ−2 的 pre-MoE state 到 layer ℓ attention 之间的窗口。论文将窗口写成：
+### 4.1 提前学出实际读取集合 {#1_2}
 
-```text
-Aℓ = T_MoE(ℓ−2) + T_layer(ℓ−1)
-```
+第 32 层有两条分支。**提前运行的只有索引分支。** 它取第 30 层注意力之后、MoE 之前的残差，用第 32 层自己的 RMSNorm 参数重新归一化，再做索引投影和位置编码，得到当前 token 的索引查询向量和索引键。它不复用第 30 层的查询向量或块编号。
 
-选择和缓存规划耗时记为 T_selℓ，SSD 读取到 HBM 完成耗时记为 T_fetchℓ。attention 不被读取阻塞的充分条件是：
+历史 token 的索引键也按同样的方法产生，压缩后留在 HBM。索引器有 16 个查询头，共享一个 128 维索引键头。每个候选块覆盖连续 16 个 token。索引器计算各查询头与块内各压缩键的点积，取其中的最大值作为块分数，返回得分最高的 128 个块的编号。
 
-```text
-T_selℓ + T_fetchℓ ≤ Aℓ
-```
+主分支仍等到第 32 层真正执行时，才用这一层的输入计算查询向量和新 KV。它直接使用索引分支交来的 128 个编号，不再重选。
 
-将两个阶段分别放入对应的计算区间，可以使用更简单的调度约束：
+**提前选出的块就是注意力最终使用的块。** 这不要求新模型与改造前的模型选出相同的块。检索能力能否保住，要看继续训练后的评测结果。
 
-```text
-T_selℓ  ≤ T_MoE(ℓ−2)
-T_fetchℓ ≤ T_layer(ℓ−1)
-```
+### 4.2 选块与取数的调度 {#2_3}
 
-两层指选择所用的 state 来自 ℓ−2，1.5-layer 指可用时间覆盖 ℓ−2 的 MoE 加上完整的 ℓ−1，ℓ−2 的 attention 已经完成，ℓ 的 attention 是截止点。这两个不等式是性能预算，正确性仍由 attention 的 ready dependency 保证。读取迟到时，计算会等待，系统不会丢弃已选择的 block。后续章节分别缩短选择、控制 miss 数量，并降低每个批次的跨节点读取开销。
+索引器在 GPU 的另一条执行流上运行。专家分布在多张 GPU 上时，MoE 需要做 All-to-All 通信，索引器可以利用这期间空闲的计算单元。选块和规划一结束，I/O 引擎就发出读取请求，主分支继续算第 31 层。
 
-## 4. 前瞻选择：创建窗口
+如果等到第 31 层注意力之前才开始选，就错过了第 30 层的通信空隙，选块和读盘要挤在一层里。再往前挪到第 30 层注意力之前，隐藏状态与目标层又隔了一次注意力计算，却没有改善调度。
 
-训练无关的预测会产生遗漏，未经适配的早期选择直接供 attention 使用又会影响检索精度。MFlashKV 把每个 offloaded layer 的实际读取集合提前 1.5 个 layer 暴露出来，再用索引压缩和 page-sized KV 让这个窗口可以容纳选择与读取。
+第 0、1 层找不到两层之前的输入，仍在本层选择，KV 常驻 HBM。第 2～5 层的输入来自最前面的四个稠密层，少了专家通信可供重叠，但仍从 SSD 取数。小批量解码时，这几层会有少量等待。
 
-### 1. 提前学习实际读取集合
+预填充也用同一个前瞻索引器。因为历史已在显存里，预填充不用逐层读盘，只需生成新索引，并记下末尾一段输入选过哪些块。
 
-设 layer ℓ−2 的 attention 之后、MoE 之前的 residual state 为 xℓ−2^pre。MFlashKV 把它送入 layer ℓ 的 Index Branch，使用 stop-gradient 隔离主干梯度。
+### 4.3 在 MoE 计算期间完成选择 {#3_1}
 
-```text
-qℓ^idx = fℓ^Q(sg(xℓ−2^pre))
-kℓ^idx = fℓ^K(sg(xℓ−2^pre))
-Iℓ     = TopKBlocks(qℓ^idx, K̄ℓ^idx)
-```
+上下文越长，要扫描的索引键越多，MoE 却不会等比例变慢。MFlashKV 用 Softmax Pool 缩短扫描：每层学习一个 128 维探针向量，把连续四个索引键合成一个。
 
-fℓ^Q 和 fℓ^K 使用 layer ℓ 的 attention-input RMSNorm 参数、index projection 和位置编码，重新得到当前 token 的 index query 与未压缩 index key。K̄ℓ^idx 是历史 token 产生的压缩 index key。
+1. 用探针分别与四个键做点积，除以 `√128`，在这四个分数上做 softmax，得到权重。
+2. 用这组权重对四个原始键加权求和。与直接取平均相比，得分高的键在结果里占的比重更大。
+3. 把合成的键量化成 FP4。128 个分量占 64 B，加上 8 B 缩放参数，共 72 B，平摊到每个 token 是 18 B。
 
-Index Branch 使用 16 个 index query heads，单个共享 index key head 的维度为 128。TopKBlocks 对每个 16-token candidate block 计算各 head 和压缩 key 的最大点积相似度，返回 k=128 个 block ID。只有 Index Branch 使用提前的 state。Main Branch 仍从 layer ℓ 自己的输入 xℓ 计算该层的 KV。
+每个 16-token 块仍有自己的边界，只是索引从 16 个 FP16 键变成 4 个 FP4 键，占用从 4,096 B 降到 288 B。解码新生成的 token 先留在显存里的尾块，每凑齐四个就向索引追加一项。
 
-Attention 直接使用 Iℓ，因此预取集合和最终使用集合一致，不再需要目标 layer 的第二次索引和 corrective read。固定的 sink、local block、新生成 token 的 block 始终驻留 HBM，只有历史 block 会产生 miss。
+### 4.4 一个选中块，一次 SSD 读取 {#4-ssd}
 
-### 2. 调度选择与获取
+索引只占 288 B，主注意力读的仍是 16 个 token 的完整 KV。主分支采用共享 KV 的多查询注意力，128 个查询头共用一份数据。每个 token 存一个 256 维向量，**全部 256 维用于 Key，后 192 维同时用作 Value**。只有前 64 维应用旋转位置编码（RoPE），无须为 Value 再存一份。
 
-Index ℓ 与 layer ℓ−2 的 MoE block 并行运行。专家并行时，indexer 可以填充 MoE 的 all-to-all 阶段。选择与规划完成后，I/O engine 发起 miss，layer ℓ−1 继续执行，finish 在 layer ℓ attention 开始前收集数据。
+用 FP8 存储，每个 token 占 256 B，一块正好是 `16 × 256 B = 4 KiB`。只读一个 token 也得传一整页，而按块选，模型选中的单位、SSD 读出的单位和 HBM 缓存槽位一样大。去重后每个未命中的历史块只读一次，所有查询头复用这次读取。
 
-选择点取在 layer ℓ−2 的 pre-MoE state。若使用 layer ℓ−1 的 pre-attention state，选择会和 layer ℓ−1 attention 共享时间，而且远端读取只有一个 layer 的窗口。若退回 layer ℓ−2 的 pre-attention state，会增加额外的 representation drift，却没有得到更长的有效调度空间。
+### 4.5 模型训练与适配 {#5}
 
-Layer 0 和 1 没有更早两层，使用自身输入选择并把 KV 保留在 HBM。Layer 2–5 使用 MiniMax-M4 的四个 dense layer 的 state，仍然从 SSD 服务，在小 batch 下会有轻微读取停顿，batch 增大后停顿消失。
+作者从中间检查点继续训练，先启用两层前瞻，再启用四合一的 Softmax Pool。两次切换都沿用原有优化器状态和学习率计划。
 
-Prefill 不执行 decode 中按层 issue/finish 的读取路径。它直接在 HBM 中运行同一个适配后的两层前瞻 selector，生成新 token 的压缩索引，并记录尾部 Top-k 选择供 decode 预热。
+训练时，主分支告诉索引器，选中的这些 token 各自分到了多少注意力。作者对主分支的注意力头分组求平均，用 KL 散度衡量索引分支的打分分布与这个目标的差距。早期残差在进入 RMSNorm 之前就停止梯度回传，索引损失也不更新共享的 RMSNorm 权重。
 
-### 3. 将选择限制在窗口内
-
-未压缩 index 的扫描长度随历史增长，而 MoE block 的时间大致固定。MFlashKV 用 Softmax Pool 对每四个连续的 128 维 index key 做一次学习型汇聚。设窗口 i 内的四个 key 为 k4i+j，j∈{0,1,2,3}，每层有一个可学习 probe q̂ℓ：
-
-```text
-k̄i = Σj wij k4i+j
-wij = softmaxj(q̂ℓ k4i+jᵀ / √128)
-```
-
-probe 会为显著 key 分配更高权重，使它们主导汇聚结果。每个 16-token block 产生四个 pooled key，block 边界仍然保留，扫描长度和 key 数量都缩短四倍。decode 中的新 token 先放在固定驻留的 tail block，积累四个 token 后再压成一个索引条目。
-
-FP4 量化把原生 FP16 index key 从 256 B 降到每 token 每层 72 B。再结合 4× Softmax Pool，每 token 每层的索引占用为 18 B。一个 16-token block 的索引从 4,096 B 降到 288 B，总体缩小 14.2 倍，相比未池化 FP4 再缩小 4 倍。完整压缩索引可以驻留 HBM，选择过程不需要从 SSD 读取索引。
-
-### 4. 一个选中块对应一次 SSD 读取
-
-SSD 对 2 KiB 和 4 KiB 读取的时间接近，因此 MFlashKV 选择填满 4 KiB 页面，同时避免把过多未选中的邻居带进来。
-
-Main Branch 使用 shared-KV MQA，128 个 query head 共享每 token 一个 256 维存储向量。前 64 维应用 RoPE 作为 key，后 192 维不旋转，直接作为 value 使用。FP8 存储时，一个 16-token block 的 payload 为：
-
-```text
-16 × 256 B = 4,096 B = 4 KiB
-```
-
-模型、缓存和传输层统一以 16-token block 为单位。下文的 KV block 指 16-token 单元，SSD page 指 4 KiB 页面，HBM slot 指缓存中的存放位置。4-token pooling window 只用于压缩 index，与 KV block 是两个粒度。一个缺失 KV block 对应一次对齐的 4 KiB SSD 读取和一个 HBM slot。sink、local block、部分驻留的 tail block 固定在 HBM，只有选中的历史 block 会 miss。稀疏 kernel 会把每个 query 的选中 block 流式载入片上存储，128 个 head 可以复用同一份 block。
-
-### 5. 训练与适配模型
-
-两层前瞻改变了 indexer 的输入分布，索引压缩改变了候选 key 的数量。MFlashKV 从中间 checkpoint 继续训练，分两阶段先启用两层前瞻，再启用 4× Softmax Pool，同时保留原有 optimizer state 和学习率计划。
-
-Index Branch 输入的 pre-MoE residual 在送入共享 RMSNorm 前 detach。Index Branch 的损失不会向共享 RMSNorm 权重传播，更新范围限制在 Index Branch。训练时增加 KL divergence，让 Index Branch 对选中 token 的多头评分分布对齐 Main Branch 的 detached、group-averaged attention 分布。
-
-Softmax Pool 的 probe q̂ℓ 先用 index query 在 token 和 query head 维度上的 calibration mean 初始化，再与 Index Branch 一起优化。教师分布先在 token 级别计算，再把每个池化窗口内四个 token 的概率求和，学生分布对 pooled key 打分后进行 KL 对齐。当前 query 所在的 local block 可能聚合未来位置，因此它同时从 teacher 和 student 的 KL target 中排除，以保持因果性。
+加入池化后，作者用校准数据上各 token、各头的索引查询向量均值初始化探针，再与索引分支一起训练。主分支把同一窗口内四个 token 的注意力概率相加，索引分支则给压缩后的键打分，双方按窗口对齐。当前查询所在的局部块可能混入未来位置的信息，所以两边计算 KL 损失时都排除这个块。
 
 ## 5. MFlashKV 缓存规划器
 
-前瞻选择决定读取何时开始，fetch window 仍然只有一个 layer 的计算时间。缓存规划器需要提高平均命中率，也要抬高最差 layer 的命中率，让一个 batch 中最拥挤的 layer 的 miss 数量仍能在窗口内完成。
+### 5.1 平均命中率与最差层命中率 {#1_3}
 
-### 1. 提高平均命中率与最差层命中率
+投机解码可以在一步中验证多个 token。作者回放了 1,533 条解码轨迹，每个请求每层有 8 个查询，每个查询选 128 块。看起来要读 1,024 块，合并重复编号后，平均只剩 294～311 个不同的块。下一步还会选中其中约三分之二。
 
-论文回放了 1,533 条生产 decode trace，历史长度从 64K 到超过 512K。每个请求每层每步有 8 个 speculative query token，每个 token 选择 128 个 block，共 1,024 次选择，但实际只有 294–311 个不同 block。后文的命中率按每层每步的 distinct historical block 统计，Q 表示每请求每层的平均缓存 quota，单位是 token。下一步会重复选择其中约三分之二，说明有限 HBM 可以吸收大多数读取。
+这里的命中率按去重后的历史块计算。平均命中率决定总共要读多少数据，但每一层都只有自己的取数时间。某一层集中缺块，其他层的高命中率帮不上忙。
 
-在每请求、每层独立分配、配额 Q=32K token 的情况下，最差层的 miss 约为平均层的两倍，是最冷层的六倍。L5–L8 和 L64 形成两个命中率低谷，低谷位置会随 Q 和历史长度变化。新请求和短请求的分区还可能空闲，长请求却发生抖动。
+作者把 64 个不同长度的请求放在一起回放，缓存总量相同，平均每个请求每层能放 32K token。各方案都按精确的最近最少使用顺序（LRU）淘汰，只改变谁能共用空间。
 
-论文比较了容量相同的四种 exact-LRU 共享范围。
+| 缓存共享范围 | 平均命中率 |
+| --- | ---: |
+| 请求和层各自独占 | 91.9% |
+| 同一层跨请求共享 | 93.1% |
+| 同一请求跨层共享 | 92.5% |
+| 同一张 GPU 上的所有请求和卸载层共享 | 93.8% |
 
-| 规划范围 | 解决的问题 |
-| --- | --- |
-| 每请求、每层 | 分区隔离，无法借用空闲 slot |
-| 跨请求、每层 | 长请求可以使用短请求留下的空闲 slot |
-| 每请求、跨层 | 热层可以使用同一请求冷层的 slot |
-| 全局 | 同时跨请求和跨层共享 slot |
+跨请求共享，长请求可以用上短请求空着的槽位。但不同请求往往在相同的层集中缺块，单靠跨请求共享很难改善这些层。跨层共享则能把冷门层的空间让给热门层。
 
-在 64 个混合长度并发请求、Q=32K 时，全局 pool 将最差层命中率从 85.2% 提高到 89.3%。同一批请求中最忙的 layer 平均读取 3.1K 个 block，P99 为 4.3K，比隔离分区少 30%。无限容量 cache 的 L5–L8 仍只有 91.5% 命中率，剩余缺口来自首次访问，需要 prefill 预热。
+两者一起用，最差层的命中率从 85.2% 升至 89.3%。把 64 个请求加在一起，每步读盘最多的那一层平均要读约 3,100 块，比独占时少 30%。即使缓存永不淘汰，第 5～8 层的最低命中率也只有 91.5%，因为有些块是第一次访问。
 
-因此 MFlashKV 在每个 decode GPU 上放置一个跨所有 offloaded layer 和请求的 exact-LRU pool。把 quota 缩小五倍以上，step time 增长最多 1.7%。全局 pool 的读取量比 per-request pool 少 1%–10%，并且无需在请求进出时重新规划分区。
+### 5.2 单层缓存规划 {#2_4}
 
-### 2. 规划单层
+每张解码 GPU 维护一个全局池。数百万个槽位如果逐个串成链表，更新顺序就得沿着指针逐个访问。规划器改用每组 256 个槽位的描述符，按从冷到热的顺序排列。一次规划在 GPU 上分三步完成：
 
-Planner 将一个 batch 的选择转换为 attention block table、新 token 的写入位置和 miss 列表。它使用 256-slot descriptor 组成的冷到热链表，避免数百万 slot 的逐 slot 指针追踪。每个缓存 block 记录所属 history 的 generation，释放 history 时递增 generation，slot 变冷后即可在 O(1) 时间失效。
+1. **Resolve，去重。** 合并同一请求多个查询选中的重复块，也合并不同请求共享前缀里的相同块。
+2. **Access，分配槽位。** 固定驻留的块直接使用。其余块在一轮并行处理中完成查找：命中块移到热端，缺失块从冷端领一个槽位。
+3. **Emit，生成计划。** 写出注意力要用的块表、新 token 的写入位置和缺失块清单。每个缺失块只生成一笔读，目的槽位已经确定。
 
-规划分三步运行。
+描述符变稀疏后，规划器把有效项紧凑地排到另一块缓冲区，再切换过去。缓存块还记着所属会话历史的版本号。释放整段历史时，只需递增版本号就能让旧块全部失效，无须逐块查找。
 
-1. **Resolve** 合并 speculative query token 的重复选择，也合并共享 prefix 的请求。
-2. **Access** 直接处理 pinned block，在一次并行遍历中把 hit 移到热端，为 miss 领取冷端 slot。
-3. **Emit** 写入 attention block table，并为每个不同 miss 生成一个存储读取请求。
+**提前占好的槽位会不会在读完之前被下一层淘汰？** 规划器循环使用三张块表，一张供当前层执行，另外两张记录提前准备的计划。它按注意力使用数据的顺序规划，最多只有两层的计划还没交给注意力。
 
-I/O engine 不负责选择 HBM slot，finish 只需把 staging page 搬到 planner 预留的位置。三个 block table 组成环，保持一个正在执行的计划和最多两个提前计划，使规划可以放进 serving device execution graph。
+比如第 32 层选中的块刚移到热端，第 33 层就来申请槽位。池中为两层最坏情况下的工作集留足了空间，第 33 层从冷端取，取不到第 32 层正在读入或等着使用的块。规划器因此可以让这些块留在 LRU 链上，不必给每个槽位单独加锁定标记。
 
-Planner 在 layer ℓ−2 的 MoE 旁边运行，计划按 attention 消费顺序提交，最多有两个计划中的 layer 等待消费。sink、local block、等待写回的 block 和预热暂借的 slot 暂时离开 LRU 链。正在读取或等待 attention 的 block 保持精确 recency，pool 还为两层最坏工作集预留空间，冷端淘汰不需要逐 slot 检查。
+固定驻留的序列起始块和局部块、等待写回的块、借给预热流程的槽位则暂时离开 LRU 链，直到可以重新参与淘汰。
 
-### 3. 用 Prefill 预热缓存
+### 5.3 用预填充的选择结果预热缓存 {#3-prefill}
 
-请求从 prefill 转入 decode 时，decode cache 是冷的。第一步选中的历史 block 全部需要从存储读取，读取量约为 steady-state 的 12 倍，随后命中率逐步上升，到 20 步仍低于稳态 91.5%。
+第一次解码时，历史块还没进解码 GPU 的缓存。每请求每层平均分到 32K token 空间时，第一步的读取量约为稳态的 12 倍。
 
-论文比较随机历史 block、最近连续 KV 和 prefill 最后 x 个 token 选中的 block。随机预热即使填满 544 MiB，第一步也只命中 18%。最近 16K token 的 tail 在 128K–192K 历史上命中 40%，超过 512K 历史后降到 30%。
+预热可以搬最近写入的 KV，也可以搬最近被选中的 KV。两者差别很大：把最近 32K token 的 KV 全搬过去，第一步命中率只有 49%。只看预填充最后 64 个 token 选中了哪些历史块，把这些块的并集搬过去，第一步命中率就能达到 74%。
 
-Prefill 自己的选择能找到分散在历史中的显著 block。相近的预加载量下，最后 64 个 token 的选择并集把第一步命中率提高到 74%，超过 512K 历史仍高于 71%。最后 512 个 token 的选择并集达到 84% 的第一步命中率和 90% 的第二步命中率。
+MFlashKV 最多回看本轮实际计算的最后 512 个输入 token，不重算复用前缀的选择。每层用 `atomicMax` 记录各块最后一次被选中的位置，优先保留最近选中的块。32K 配额下，每层最多搬 2,048 块。
 
-MFlashKV 采用 best-effort tail warm-up。设 L_ext 是 prefill 实际计算、没有复用 prefix 的 prompt token 数，预热使用最后 min(L_ext, 512) 个 token 的选择，并受每层 2,048 个 block 的配额限制。每层 kernel 用 atomicMax 记录 block 被尾部 token 选中的最新位置，prefill 保留最近选择的 block。请求加入 decode batch 前，prefill 通过 RDMA 把这些 block 写入 decode GPU 冷端借出的 slot。
+请求进入解码批次前，预填充 GPU 通过 RDMA 把这些块写到解码 GPU 从冷端借出的槽位。解码 GPU 在两步之间去重，把有效块放到热端，把多余槽位还回冷端。
 
-即使只有 16-token tail，第一步命中率也能达到 61%，传输量不到填满 32K recent KV 的四分之一。512-token tail 把每请求命中率从 81.6% 提高到 90.5%，decode 阶段 SSD 读取减少 25%，代价是每请求一次 512 MiB 的 GPU-to-GPU RDMA 传输，且在第一步 decode 前完成。
+使用 512 个 token 的选择记录，第一步命中率达到 84%，第二步达到 90%。按请求统计，平均命中率从 81.6% 升至 90.5%，解码期间从 SSD 读取的数据少了 25%。代价是第一次解码前，每个请求要做一次 512 MiB 的 GPU 间传输。
 
-## 6. GPU 驱动的跨节点访问
+## 6. GPU 驱动的跨节点访问 {#6-gpu}
 
-Planner 生成一批带 LBA 和预留 HBM slot 的 4 KiB 读取。I/O engine 需要满足三个条件。
+### 6.1 GPU 驱动的 NVMe 队列 {#1-gpu-nvme}
 
-- 一整个 miss batch，包括最慢的远端读取，也要在 layer ℓ−1 的时间内完成。
-- 读取飞行期间不能占用 layer ℓ−1 的 GPU 计算资源。
-- GPU 必须直接从 device 上的 miss list 发起读取，让 I/O submission 进入 device execution graph，避免每层都同步 GPU 和 host。
+到这一步，缺失块的逻辑块地址（LBA）和目标 HBM 槽位都已确定。I/O 引擎按目标 SSD 分组，每张推理 GPU 在自己访问的每块盘上独占队列对。本地盘同样走 RDMA 接口，只是通过本地网卡回环。
 
-MFlashKV 让 serving GPU 直接驱动本地和远端 NVMe queue，并把一个 batch 拆成 submission kernel 和 completion kernel。
+存储节点的内核模块在初始化时建好 NVMe 提交队列（SQ）和完成队列（CQ）。每个 SQ 条目配一个 4 KiB 暂存槽。网卡能访问五块注册区域：SQ、CQ、暂存区、SQ 尾门铃和 CQ 头门铃。两个门铃各只暴露对应的 4 字节寄存器。
 
-### 1. GPU 驱动的 NVMe 队列
+**暂存区按队列深度分配，不随会话历史增长。** 例如深度为 256 的队列，需要 1 MiB 暂存空间和 20 KiB 队列空间。暂存区可以在页锁定的主机内存里，也可以在存储节点 GPU 的显存里。CPU 负责初始化、注册和恢复，两端都不需要 CPU 逐笔处理读写。
 
-存储侧 kernel module 创建 NVMe submission queue 和 completion queue，每个 SQ entry 对应一个 4 KiB staging slot。每个 queue pair 暴露五类 RDMA region，覆盖 SQ、CQ、staging buffer、SQ-tail doorbell 和 CQ-head doorbell。doorbell region 只覆盖对应的 4-byte 寄存器。
+### 6.2 提前提交，在使用前完成 {#2_5}
 
-staging buffer 位于 pinned host memory 或存储节点 GPU 的 HBM。队列深度决定缓冲区大小。深度 256 的 queue 需要 1 MiB payload slot 和 20 KiB SQ/CQ 空间。Serving GPU 通过 device networking interface 驱动 RNIC，把命令写入远端 SQ，再通过 RDMA 写 SQ-tail doorbell。doorbell 最终作为 PCIe peer-to-peer 寄存器写到 SSD controller，触发 SSD 执行命令。
+一次远端读分成两个 GPU 内核。`issue` 提交后就返回，`finish` 在目标层即将使用 KV 时才运行。两者之间没有常驻线程轮询 CQ。
 
-这个数据路径没有远端 CPU polling loop、software target 或 CPU relay。CPU 只负责初始化、注册和恢复。每个 GPU 在它访问的 SSD 上拥有独立 queue pair，block 以 4 KiB 为单位条带化到多个 SSD，planner 再按目标 SSD 分组提交，避免单块盘决定整个 batch 的完成时间。
+![推理 GPU 先写远端提交队列并更新门铃，SSD 把数据写入暂存区，GPU 在目标层计算前取回完成项和数据页。](../images/mflashkv/remote-read.png)
 
-### 2. 提前发起，在使用前完成
+远端读取的提交与完成。根据 MiniMax 论文图 12 及正文绘制，省略两端网卡。
 
-**Issue** 阶段为每个 distinct miss 构造 64-byte NVMe command，写入目标 4 KiB page 的 LBA 和 staging slot 地址。GPU 通过一条 RDMA work-request chain 完成三步，写 SQ 中的 command，读取 8-byte SQ region，再以带 fence 的写操作更新 SQ-tail doorbell。readback 和 fence 确保 SQ 内容在 doorbell 之前可见，issue 完成后立即返回。
+**提交。** GPU 为每个缺失块构造一条 64 B 的 NVMe 读命令，写入起始 LBA 和暂存槽的 DMA 地址。同一队列的一批命令合成一条 RDMA 工作请求链：先把命令写到远端 SQ 尾部，再从 SQ 区域读回 8 B，最后用带栅栏的写更新 SQ 尾门铃。
 
-**Finish** 阶段接近消费 layer 时读取 CQ entry，并以带 fence 的读取把 staging page 搬到预留 HBM slot。它按 command ID、phase 和 status 匹配 completion，验证 SSD 已写入数据且页面可见，再写一次 CQ-head doorbell 回收 batch。Attention 要等服务该 layer 的所有 queue 就绪。
+读回和栅栏保证 SSD 收到门铃通知前，命令已经可见。远端网卡通过 PCIe 点对点写访问门铃寄存器。SSD 随后取走命令，把数据写入暂存槽，再发布完成项。此时推理 GPU 可以继续算第 31 层。
 
-Issue 返回后没有常驻 GPU polling。SSD 在后台独立服务读取，GPU 计算资源继续执行 layer ℓ−1。Finish 若发现读取已完成，会在一条 RDMA work-request chain 中同时取回 completion 和数据页。若仍有未完成读取，finish 会等待它们再向 attention 提供数据。
+**完成。** `finish` 先读 CQ，再用带栅栏的读把暂存页搬进规划器预留的 HBM 槽位。如果这时整批都已完成，取完成项和取数据可以放在同一条 RDMA 请求链里，省下一次往返。如果仍有未完成的命令，`finish` 必须等它们完成，不能把暂存槽里的内容当作有效结果。
 
-Planner 把 miss ID、LBA 和目标 slot 写入 device memory，issue kernel 直接读取这些值。decode step 的 execution graph 可以在 miss 数量变化时重复使用，不需要 host callback、device-to-host 拷贝或每层 graph break。写回沿用同一协议，使用低优先级 queue、bounded outstanding writes 和 FUA，FUA 让写入在 NVMe completion 前完成强制持久化，避免写流量争用 fetch window，未完成的 tail block 始终驻留 HBM。
+I/O 引擎按命令 ID、阶段位和状态核对完成项，确认对应页面的数据可见，再更新一次 CQ 头门铃，归还这一批完成队列条目。服务这一层的所有队列都就绪后，注意力才能开始。
+
+**执行图与写回。** 块编号、LBA 和槽位都在显存里。即使每步缺失块数不同，运行时也能重放同一张执行图，不必逐层把清单拷回 CPU。CPU 可以同时调度下一批请求。
+
+写回时，GPU 先把填满的块传到暂存区，再按相同顺序提交写命令。系统用独立的低优先级队列并限制在途写入数，避免挤占读带宽。每次写都设置 FUA，收到有效完成项才算完成。未填满的尾块留在 HBM。
 
 ## 7. 评估
 
-论文在 MiniMax-M4 上回放 agentic session，考察 SSD 扩展 KV 容量后能否保持 HBM 级延迟，以及相同 GPU 能否服务更多会话。
+### 7.1 实验设置 {#1_4}
 
-### 1. 实验设置
+作者把预填充和解码分开部署。三个预填充实例各自以流水线并行方式运行 MiniMax-M4。解码实例的注意力采用 16 路数据并行，MoE 采用专家并行。4 个节点上的 32 块 NVMe SSD 通过 RoCEv2 组成共享池，队列深度为 1,024。
 
-Prefill 和 decode 部署在不同实例。Prefill 使用三套 pipeline 实例，decode 使用 16 个 data-parallel attention rank 和 expert-parallel MoE。一个五层 draft model 每步提出七个 token。所有系统使用 GPU HBM 的 90% 存放权重和 KV。历史位于四节点 32 块 SSD，queue depth 为 1,024，使用 round-robin arbitration。
+端到端实验闭环回放 429 个 DeepSWE 会话，共 51,225 个请求，每个会话复制 10 份。一次请求的提示词平均长 114.4K token，其中 113.8K 是历史，新增输入只有约 650 个 token。每轮按记录输出，等记录中的思考时间过去，再发下一轮。
 
-工作负载包含 429 个 DeepSWE session、51,225 个请求，每个 session 复制 10 份并闭环回放。单请求平均 prompt 为 114.4K token，其中 session history 为 113.8K，新输入为 0.65K，输出为 0.77K。所有系统使用相同的 speculative acceptance，平均每步接受 4.16 个 token。
+所有方案使用同一个适配后的模型，给权重和 KV 留出 90% 的显存。五层草稿模型每步提出 7 个候选 token。回放时，各方案按相同规则模拟投机解码，论文报告平均每步输出 4.16 个 token。
 
-对比项包括全量 HBM、SGLang HiCache、使用 DRAM 的 MFlashKV、Janus 和 SSD 版 MFlashKV。DRAM 版保留 MFlashKV 的前瞻、缓存规划和模型，只把 SSD pool 换成每个 decode 节点 1.4 TiB 的 pinned host-memory store。
+全显存方案把全部历史放在 HBM。HiCache 在轮次之间用主机内存保留历史。MFlashKV 的 DRAM 版保留前瞻和缓存规划，只把共享 SSD 池换成每个解码节点各自管理的 1.4 TB 页锁定内存。
 
-### 2. 端到端服务性能
+Janus 原本面向本地 SSD。这次对照实验把 Janus 的两遍选块和补读调度放在同一个适配后的模型、同一批 SSD 上运行，比较两种调度的代价。
 
-在 768 个并发 session 时，KV 仍能放入 HBM。MFlashKV 的输出吞吐为 38.5K token/s，全量 HBM 为 38.8K token/s，达到后者的 99.3%。MFlashKV 的中位 TPOT 为 14.2 ms，读取停顿占 decode 时间 1.7%。Janus 的中位 TPOT 为 27.8 ms，读取停顿为 23.4%。
+### 7.2 端到端服务性能 {#2_6}
 
-在 1,152 个 session 时，历史超过 HBM。全量 HBM 因下一轮需要重算被驱逐历史，吞吐降到 2.1K token/s。MFlashKV 的 batch 增长到每 rank 50.7 个请求，吞吐达到 47.6K token/s，中位 TPOT 为 17.1 ms，读取停顿为 0.8%。DRAM 版吞吐为 42.9K token/s，HiCache 为 38.6K token/s。
+**历史还放得下时。** 768 个并发会话下，全显存方案每秒输出 3.88 万个 token，MFlashKV 的 SSD 版为 3.85 万，达到前者的 99.3%。SSD 版等待 KV 读取的时间占解码时间的 1.7%，Janus 为 23.4%。两者每个输出 token 的耗时中位数（TPOT）分别为 14.2 和 27.8 毫秒。
 
-继续增加到 1,920 个 session，MFlashKV 的平均 decode batch 达到每 rank 78.8 个请求，吞吐升到 53.8K token/s。读取停顿从 1,152 个 session 的 0.8% 降到 1,536 个 session 的 0.3% 和 1,920 个 session 的 0.2%。在后两个负载下，MFlashKV 的输出吞吐是 Janus 的 1.5–1.6 倍，中位 TPOT 约为其一半。1,920 个 session 时，MFlashKV 完成 70.0 个请求/s，Janus 完成 42.9 个请求/s。
+**历史超过显存时。** 并发升至 1,152 个会话，每个解码并行单元要保存约 770 万 token，显存池却只能容纳 545 万。全显存方案下一轮得重算已淘汰的前缀，预填充实例忙不过来，吞吐降到每秒 2,100 个 token。
 
-在中位 TPOT 不超过 25 ms 的条件下，各系统测得的最高输出吞吐如下。
+HiCache 可以从内存恢复前缀，但在 600 秒里累计搬了 29.9 TB 数据。MFlashKV 的 DRAM 版只取缺失块，不过同一会话换节点后可能重复缓存前缀，调度器倾向于把它送回原节点。共享 SSD 池允许任意解码单元读取历史，调度器更容易平衡负载。三者的输出吞吐分别为每秒 3.86 万、4.29 万和 4.76 万个 token。
 
-| 系统 | 最高吞吐，K token/s | 限制因素 |
-| --- | ---: | --- |
-| All-HBM | 38.8 | HBM 容量 |
-| HiCache | 38.6 | step time |
-| MFlashKV（DRAM） | 42.9 | DRAM 容量 |
-| Janus | 未达到目标 | 读取停顿 |
-| MFlashKV（SSD） | 53.8 | 本次测试负载未触顶 |
+**再增加并发。** 从 1,152 增至 1,920 个会话，SSD 版每个并行单元的平均解码批大小从 50.7 升至 78.8。前面几层的计算时间也变长，等待 KV 的时间占比从 0.8% 降至 0.2%。此时 MFlashKV 每秒完成 70.0 个请求，Janus 为 42.9 个。
 
-在固定 batch 的测试中，MFlashKV 达到全量 HBM 吞吐的 95.1%–97.5%。每 rank 128 个请求时，MFlashKV 吞吐为 59.1K token/s，比 DRAM 版在 64 个请求时的最佳值 51.2K 高 15.5%。每 rank 每步的 SSD 读取量从 5.9 MB 增长到 205.9 MB，去重后的 miss rate 从低于 0.9% 增长到 2.32%，layer 32 的 KV 都能在 attention 前 0.12–0.28 ms 完成。
+按 TPOT 中位数设定上限，各方案实测的最高达标吞吐如下，单位为千 token/s。
 
-### 3. 消融研究
+| 方案 | 不超过 20 毫秒 | 不超过 25 毫秒 |
+| --- | ---: | ---: |
+| 全显存 | 38.8 | 38.8 |
+| HiCache | 38.5 | 38.6 |
+| MFlashKV（DRAM） | 42.9 | 42.9 |
+| Janus | 未达标 | 未达标 |
+| MFlashKV（SSD） | 47.6 | 53.8 |
 
-缓存 quota 从 64K 降到 12K token 时，读取量增加 6 倍，step time 增长最多 1.7%。降到 8K 时，step time 增长 7%–8%，降到 6K 时增长 18%–24%。4K 已经低于每步选择的 294–311 个不同 block，step time 增长到 3.8–5.6 倍。
+**固定批大小，结果会怎样？** 在能跑相同批大小的配置上，SSD 版的解码吞吐是全显存的 95.1%～97.5%。上表中 SSD 版能超过全显存，是因为它能留住更多会话历史，容纳更大的批次。53.8 是这次会话回放测到的最高值，并非系统的吞吐上限。
 
-每请求、每层的独立分区需要容纳一个 layer 的 distinct block。对 1,533 条 64K–512K 历史 trace，最忙 layer 每步平均需要 9.2K token 的工作集。8K quota 下，per-layer 分区在 85% 的 trace 上会溢出，而全局 pool 仍能把 step time 控制在 64K quota 的 8% 以内。
+单独测解码，每个并行单元固定 128 个请求，SSD 版的解码实例合计每秒输出 5.91 万个 token。每步每个并行单元要读 205.9 MB。在所有测试批大小下，第 32 层的 KV 都比注意力需要它的时刻早 0.12～0.28 毫秒就绪。
 
-只把选择提前、让读取 inline，收益有限。完整的 MFlashKV 调度在 64K 和 8K quota 下分别把 step time 压到 no-lookahead 的 1/1.30 和 1/1.59 左右。它每步隐藏 28–31 ms 的选择、规划和读取，只暴露 2.2–2.4 ms，其中 KV 读取暴露 0.6–0.9 ms。Janus 在两个 quota 下的 step time 仍分别为 MFlashKV 的 1.37 倍和 1.64 倍，corrective read 让每步暴露 19.0–22.1 ms 的 KV 读取。
+### 7.3 消融实验 {#3_2}
 
-### 4. 模型质量与适配
+作者固定每个解码并行单元 64 个请求，每步接受 4 个 token，连续跑 512 步。以下比较的是各并行单元的单步耗时中位数，不是单个 token 的耗时。
 
-训练无关的测试显示，前瞻和索引压缩的损失集中在选择性检索任务。RULER-32K multi-key 用于长上下文多键检索，PPL 是 perplexity，SWE-bench Verified 统计代码修复任务的通过率。两层 pre-MoE lookahead 与 Softmax Pool 同时启用但不训练时，RULER-32K multi-key accuracy 从 baseline 的 81.8% 降到 32.8%，agent trajectory PPL 从 1.19568 变为 1.19638，SWE-bench Verified 从 24.75% 变为 24.54%。单独使用 AvgPool 时，multi-key accuracy 为 28.2%，单独使用 Softmax Pool 时为 53.2%，说明 query-aligned pooling 保留了更多决定选择的 key。
+**缓存能缩到多小？** 每请求每层的平均缓存配额从 64K 降到 12K token，读取量增至 6 倍，单步耗时最多增加 1.7%。降到 4K 时，容量已小于一步通常选出的 294～311 个不同块所占的空间，单步耗时增至原来的 3.8～5.6 倍。
 
-继续训练不需要重置 optimizer state 或学习率计划。两次切换期间 LM loss 保持连续，lookahead 切换后的 matched-batch loss 差异为 0.002。Softmax Pool 切换后，RULER-256K、RULER-512K 和 LongBio-512K 的初始下降在约 420B token 内恢复到切换前或更高水平，MRCR-512K 基本保持稳定。
+**只提前选块够不够？** 作者固定最终选中的块，只改变何时选、何时读。下表单位为毫秒。
 
-Post-SFT 结果如下。
+| 调度方式 | 64K 配额 | 8K 配额 |
+| --- | ---: | ---: |
+| 到目标层再选、再读 | 100.7 | 133.9 |
+| 只提前选块，读盘仍要等 | 95.1 | 128.6 |
+| Janus，提前两层预测并补读 | 105.9 | 138.8 |
+| MFlashKV，选块和取数都提前 | 77.5 | 84.5 |
 
-| 基准 | Baseline | Lookahead | MFlashKV |
+只提前选块，省下约 5.6 毫秒的索引等待，缓存规划和读盘仍挡在注意力前面。利用完整的一层半时间，MFlashKV 每步能把 28～31 毫秒的工作与计算重叠，最后还需等 2.2～2.4 毫秒，其中等 KV 读取占 0.6～0.9 毫秒。
+
+### 7.4 模型质量与适配 {#4_1}
+
+**直接改模型，不再训练。** 在同一个早期检查点上，同时打开两层前瞻和 Softmax Pool，RULER-32K 多键检索准确率从 81.8% 降到 32.8%。同一组实验里，智能体轨迹上的困惑度只从 1.19568 变为 1.19638。两项指标对改动的敏感程度相差很大。
+
+**从后期长上下文检查点继续训练。** 开启池化后，RULER-512K 平均分从 78.5 降到 70.2，继续训练约 4,200 亿个 token 后回到 78.2。LongBio-512K 则从 71.7 降到 64.6，再回升到 72.1。
+
+**相同配方下的监督微调。** 下表是三个版本微调后的准确率，单位为百分比。DeepSWE 的上下文长度中位数为 294K token，完整方案比基线高 3.26 个百分点。
+
+| 任务 | 原始基线 | 仅两层前瞻 | MFlashKV |
 | --- | ---: | ---: | ---: |
 | AIME | 87.39 | 91.32 | 88.52 |
 | MMMU-Pro | 73.86 | 74.23 | 73.37 |
 | DeepSWE | 40.22 | 40.22 | 43.48 |
 
-在 AIME 和 MMMU-Pro 上，MFlashKV 与 baseline 相差 −0.49 到 +1.13 个百分点。在长程编程的 DeepSWE 上，MFlashKV 比 baseline 和 Lookahead 都高 3.26 个百分点。
+### 7.5 GPU 驱动的 SSD 访问与扩展性 {#5-gpu-ssd}
 
-### 5. GPU 驱动 SSD 访问与扩展
+**批量提交。** 一张 GPU 从远端每块 SSD 读 64 个块。盘数从 1 增至 8，整批从 64 个块增至 512 个，完成时间从 137.02 微秒增至 176.13 微秒。连续提交多批，吞吐是单盘的 6.1 倍。
 
-本节的端到端结果仍来自四节点 32 SSD 平台，随后单独报告 8 块远端 SSD 的传输 microbenchmark、单节点带宽测试和 1–32 个 GPU/SSD pair 的 paced test。
+**提交和完成分开。** 在 8 块远端 SSD 上合计读 150 个块。把写 SQ、读回和写门铃串成一条有序请求链后，提交耗时中位数从 55.26 微秒降至 16.22 微秒。提交后立即调用 `finish`，整批耗时从 151.39 微秒降至 110.11 微秒。
 
-远端单块 SSD 上，64 和 192 个读取组成的 batch 延迟分别是单次读取的 2.1 倍和 3.9 倍。64 个读取的摊销时间为每 block 2.14 μs。把相同的 64 reads/SSD 分布到 8 块 SSD，整体 batch 从 64 增加到 512，延迟从 137.02 μs 增加到 176.13 μs，吞吐达到单盘的 6.1 倍，即理想线性扩展的 76%。
+再看模型执行。为第 32 层预取时，把 `finish` 从提交后推迟到实际需要 KV 的位置，第 31 层的前向计算少花了 16.0～75.2 微秒。假设 66 个卸载层都能节省同样的时间，作者估算每步可节省 1.1～5.0 毫秒。
 
-在 8 块远端 SSD、150 个读取的 microbenchmark 中，submission 中位耗时为 16.22 μs，占无间隔整批延迟 110.11 μs 的 15%。立即调用 finish 时耗时 91.52 μs，延迟 500 μs 后调用 finish 时为 43.01 μs。把 finish 延后到模型真正需要 KV 的位置，在六种 batch size 下每层节省 16.0–75.2 μs，估算每步节省 1.1–5.0 ms，即 SSD step time 的 2.7%–4.4%。
-
-把 SQ 写入、readback 和 doorbell 写入串成一条有序链后，submission 中位耗时从 55.26 μs 降到 16.22 μs，整批延迟从 151.39 μs 降到 110.11 μs，降低 27%。单节点带宽在 1 到 8 块 SSD 间增长 7.92 倍，达到理想线性的 99.0%。
-
-在 1 到 32 个 GPU/SSD pair 的 paced test 中，P50/P99 batch service latency 只增加 6.6%/4.4%。从 8 个本地节点 pair 扩展到 32 个跨节点 pair 时，增加幅度为 1.6%/1.2%。5.22M 次测量没有 I/O 或数据校验错误，也没有超过 5 ms 的服务时间。论文特别说明，这个测试在 admission 之后开始计时，并跳过错过的 launch period，结果代表稳定的已接纳请求服务延迟，不代表持续吞吐或模型 deadline 保证。
+**扩展性。** 单节点独立带宽测试中，8 块盘的带宽是单盘的 7.92 倍。另一项定节拍测试把 GPU 与 SSD 从 1 对增到 32 对，批次服务延迟的 P50 和 P99 分别增加 6.6% 和 4.4%。这个测试会跳过错过的发起周期，且只在请求获准执行后计时，不能据此推断持续吞吐线性增长，或每层读取都能按时完成。
 
 ## 8. 讨论
 
-MFlashKV 采用 HBM–SSD 两级层次的理由是，GPU 从 host DRAM 命中时也要经过 PCIe。在相同 PCIe 代际下，最窄链路决定 GPU 能从 DRAM 或 SSD 阵列获得的带宽。DRAM 的单次读取更快，但在有足够独立请求并能容忍 SSD 读取延迟的工作负载上，SSD 阵列可以接近相同的带宽上限。把活动工作集留在 HBM，其余历史放在 SSD，可以省去主机 DRAM KV 层。
+即便命中主机内存，独立 GPU 也要通过 PCIe 取数据。DRAM 单次读取更快，但在 PCIe 链路条件相近、盘数和独立请求足够多时，SSD 阵列也能接近同一带宽上限。MFlashKV 把活跃数据留在显存，靠提前批量读取来容忍 SSD 的延迟。
 
-论文还讨论了 SSD 的物理连接方式。在一个 8-GPU 服务器中，8 块 ×4 的 SSD 暴露 32 条 PCIe lane，8 个 ×16 的 GPU 接口暴露 128 条，SSD 接口的聚合峰值带宽约为 GPU 接口的四分之一。GPU 配对 NIC 访问 host-attached SSD 时，流量还要经过 CPU root complex 才能到达存储分支。
-
-论文提出把存储 lane 接到每个配对 NIC 的 PCIe switch。每个 NIC 为四块 ×4 NVMe SSD 保留 16 条下行 lane，配合合适的 backplane，一个 8-GPU 服务器最多可以连接 32 块 SSD，并按工作负载选择 SSD 与 GPU 的比例。这是论文提出的硬件布局方向。
+作者还提出一种硬件布局：在八卡服务器上，让每张配对网卡的 PCIe 交换芯片引出 16 条下行通道，接四块 PCIe ×4 的 SSD，使对等流量绕过 CPU 根复合体。配合相应背板，一台机器最多能接 32 块盘。这是设计提案，端到端实验用的是四台机器合计 32 块盘。
 
 ## 9. 相关工作
 
-稀疏注意力和早期选择覆盖静态窗口、推理时打分或淘汰，以及与模型联合训练的选择。已有方案通过跨 step 或跨 layer 复用选择、从早期 state 预测，或让 indexer 滞后一层来暴露读取。它们可能留下关键路径上的 corrective read，损失长程检索，或没有足够时间同时隐藏索引和远端 SSD 读取。
+HiSparse 和 ECHO 把完整历史放在主机内存，SolidAttention 和 Janus 从本地 SSD 取数。Mooncake、LMCache 和 Tutti 等系统支持前缀复用或预填充与解码分离，这些场景在执行前就知道要读哪些 KV。稀疏注意力则要等隐藏状态产生后才能确定每层的读取集合。
 
-稀疏注意力的 KV 卸载方案包括把完整历史放在 host DRAM 的 HiSparse、ECHO 和 ESS，以及使用本地 SSD 的 SolidAttention 和 Janus。前者受 DRAM 成本和容量限制，后者把模型视为固定黑盒，依赖跨 step 复用或带 corrective read 的预测。MFlashKV 训练每层的 indexer 使用两层前瞻，并把压缩索引保留在 HBM，从而在 disaggregated SSD pool 上直接服务。
-
-Mooncake、LMCache、Strata、FlatCake 和 Tutti 主要为 dense KV 管理 HBM、DRAM 和 SSD 的层次，并利用执行前已知的读取集合。稀疏注意力的读取依赖 hidden state，无法直接套用这个前提。BaM、GoFS、AGILE 和 CoPilotIO 让 GPU 驱动本地 NVMe queue，远端 SSD 通常通过 NVMe-oF 或 CPU relay 访问。MFlashKV 用 one-sided RDMA 直接访问远端 queue 和 doorbell，把 GPU initiated access 扩展到跨节点 SSD。
+BaM、GoFS 等系统让 GPU 驱动本地 NVMe 队列。MFlashKV 用单边 RDMA 操作远端队列和门铃，把这条路径延伸到其他节点。
 
 ## 10. 结论
 
-MFlashKV 将 KV 选择的时机和粒度同时交给模型与存储系统设计。训练过的两层前瞻 indexer 提前暴露最终读取集合，消除目标层重新索引和 corrective read，打开 1.5-layer 的计算窗口。Softmax Pool 和 FP4 让完整索引驻留 HBM，4 KiB page-aligned shared-KV layout 让每个 miss 对应一次 SSD 读取，全局 LRU 和 prefill warm-up 控制 miss 数量，GPU-driven RDMA–NVMe engine 批量完成跨节点访问。
-
-在 3T 参数级 MiniMax-M4 的 agent session 回放中，MFlashKV 在 KV 放入 SSD 后仍保持 HBM 级服务性能，并把容量扩展到 HBM 和 host DRAM 之外。在中位 TPOT 不超过 25 ms 时，它测得的吞吐是全量 HBM 的 1.39 倍，是 DRAM 版的 1.25 倍到 1.39 倍。相比 Janus，输出吞吐提高 1.5–1.8 倍，单输出 token 延迟降低 48%–52%。
+MFlashKV 把决定读哪些块的时间提前到模型计算途中。训练后的索引器只选一次，显存缓存吸收重复访问，GPU 把剩下的读请求成批交给 SSD。在 MiniMax-M4 的多轮会话回放中，它的输出吞吐是 Janus 的 1.5～1.8 倍，每个输出 token 的耗时中位数降低了 48%～52%。
 
 ## 参考资料
 
-[MFlashKV 论文 PDF](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf)
-
-[MFlashKV GitHub 仓库](https://github.com/MiniMax-AI/MFlashKV)
+- [Weiqi Xu 等，MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving，MiniMax 论文原文](https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf)
+- [MFlashKV 预印本，arXiv:2612.09588](https://arxiv.org/abs/2612.09588)
+- [MiniMax-AI/MFlashKV 项目仓库](https://github.com/MiniMax-AI/MFlashKV)
