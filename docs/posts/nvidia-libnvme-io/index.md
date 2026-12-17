@@ -1,5 +1,5 @@
 ---
-title: "NVIDIA/libnvme 源码阅读：一次 4 KiB 读写如何到达 SSD"
+title: "NVIDIA/libnvme 源码阅读"
 date: 2026-12-17T09:42:00+08:00
 tags: ["NVMe", "Linux", "DMA", "PCIe", "源码阅读"]
 description: "从一次 4 KiB 读写追到 Linux NVMe 驱动，分析 libnvme 的参数单位、命令封装、DMA 方向和完成语义。"
