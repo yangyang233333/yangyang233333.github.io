@@ -245,6 +245,67 @@ co_await context.multiUpdate({&casOp, 1}, false, context.ioTagCache.scanGC_markS
 
 这里比较的是 GcChunk 自己的版本 `gcInfo.gcEtag`，成功后换成 `promoted.gcEtag`。如果清理者先成功，旧写者再拿原来的 `gcEtag` 提交，删除或改写 GcChunk 的条件就不成立，同一批里的新 MetaChunk 也无法生效。反过来，写者先提交，清理者就无法再按旧版本接管。
 
+### 3.4 纠删码的数学原理与 Python 实现
+
+把 128 KiB 的 B 拆成两个 64 KiB 的数据片。取相同偏移的两个字节 `D0` 和 `D1`，校验片在这个位置存一条方程的结果 `P`。丢掉一个数据片，方程就只剩一个未知数。
+
+最简单的方程是 `P = D0 ⊕ D1`。但单机示例的 `add-cr-ec-mapping` 命令在 `CrEcMapping.cc` 中选用的是 Cauchy 型 Reed–Solomon 码：
+
+```cpp
+info.encodingArgs.encodingType = erasure_coding::EncodingType::ISA_L_RS_CAUCHY;
+info.encodingArgs.wordSize = 8;
+```
+
+在有限域 `GF(2⁸)` 中，一个字节代表一个元素，加减法都是按位异或 `⊕`。乘法把每一位当作多项式系数，相乘后对 `x⁸ + x⁴ + x³ + x² + 1`（`0x11d`）取余。除以非零元素就是乘以它的逆元。
+
+ISA-L 的 `gf_gen_cauchy1_matrix` 生成的前两行是 `(1, 0)` 和 `(0, 1)`，原样保留两个数据片。校验系数取行号和列号异或后的逆元。行列从 0 开始，第三行的两个系数就是 2 和 3 的逆元 `0x8e` 和 `0xf4`：
+
+**P = 0x8e · D0 ⊕ 0xf4 · D1**
+
+丢了 `D0`，两边异或 `0xf4 · D1` 抵消第二项，再乘以 2，得到 `D0 = 2 · (P ⊕ 0xf4 · D1)`。同理，`D1 = 3 · (P ⊕ 0x8e · D0)`。只丢校验片则直接重算。
+
+一般地，`k` 个数据片加 `m` 个校验片，编码矩阵任选 `k` 行组成的方阵都可逆，所以最多能丢 `m` 片。`IsalErasureCodeHelper.cc` 的 `reconstruct` 按可用分片的编号选出 `k` 行，调用 ISA-L 求逆。用逆矩阵乘以同序的分片向量，就能还原数据：
+
+```cpp
+if (gf_invert_matrix(decodeMatrix.get(), invertMatrix.get(), k_) < 0) {
+  return makeError(StatusCode::kInvalidArg, "failed to invert decode matrix");
+}
+```
+
+下面用 Python 3.10+ 实现 2+1。`mix` 对等长分片逐字节加权异或，恢复时把括号外的乘数分配到两项即可。
+
+```python
+def mul(value, factor):
+    product = 0
+    while factor:
+        if factor & 1:
+            product ^= value
+        factor >>= 1
+        value <<= 1
+        if value & 0x100:  # 出现八次项，消去它
+            value ^= 0x11d
+    return product
+
+
+def mix(left, right, alpha, beta):
+    return bytes(
+        mul(first, alpha) ^ mul(second, beta)
+        for first, second in zip(left, right, strict=True)
+    )
+
+
+data0 = bytes.fromhex("01 53")
+data1 = bytes.fromhex("02 ca")
+parity = mix(data0, data1, 0x8e, 0xf4)
+print(parity.hex(" "))  # 7b e1
+
+# 分别假设第一个、第二个数据片丢失
+assert mix(parity, data1, 2, mul(2, 0xf4)) == data0
+assert mix(parity, data0, 3, mul(3, 0x8e)) == data1
+```
+
+首字节算出 `0x8e ⊕ 0xf5 = 0x7b`，直接异或原始字节却是 `0x03`。用全部 65,536 种字节对测试，Python 算出的 64 KiB 校验片与 ISA-L 逐字节一致。恢复的前提是知道缺哪片，且剩余分片有效、版本一致。
+
 ## 4. 从查询命中到数据可用
 
 ### 4.1 批量探测
@@ -421,7 +482,7 @@ if access_timestamp.primary_ts() > max.primary_ts()
 
 ## 参考资料
 
-源码摘自 DeepSeek 3FS，版本固定为 `690c46a`，按 MIT 许可证引用。各代码块只去掉了共同的外层缩进。
+3FS 源码摘自 DeepSeek 3FS 提交 `690c46a`，按 MIT 许可证引用，只去掉了共同的外层缩进。第 3.4 节的 Python 代码是独立示例。
 
 - [README.md：专用 KVCache 客户端与文件接口的区别](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/README.md#L5-L32)
 - [README.md：单机示例与 2+1 编码配置](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/deploy/demo/kvcache/README.md#L152-L198)
@@ -434,6 +495,9 @@ if access_timestamp.primary_ts() > max.primary_ts()
 - [KvCacheWrite.cc：EC 登记、编码与元数据提交](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/kvcache/KvCacheWrite.cc#L620-L723)
 - [KvCacheWrite.cc：分片的跨链批量写](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/kvcache/KvCacheWrite.cc#L797-L813)
 - [KvCacheGC.cc：过期写入的接管与清理](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/kvcache/KvCacheGC.cc#L287-L345)
+- [CrEcMapping.cc：示例命令选用的编码类型](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/cli/admin/CrEcMapping.cc#L53-L56)
+- [IsalErasureCodeHelper.cc：编码矩阵与缺片恢复](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/erasure_coding/IsalErasureCodeHelper.cc#L56-L262)
+- [ISA-L ec_base.c：Cauchy 系数与有限域乘法](https://github.com/intel/isa-l/blob/7c3479e0a9dac17f448603ec1ad64c7c625f530c/erasure_code/ec_base.c#L99-L180)
 - [KvCacheLib.cc：批量查询入口](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/kvcache/lib/KvCacheLib.cc#L782-L813)
 - [KvCacheCheck.cc：探测请求与逐项结果](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/kvcache/KvCacheCheck.cc#L89-L150)
 - [Conv.h：查询长度的来源](https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/client/kvcache/lib/Conv.h#L66-L72)
