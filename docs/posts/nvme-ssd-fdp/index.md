@@ -1,5 +1,5 @@
 ---
-title: "NVMe SSD 的 FDP：用写入提示把写放大压向 1"
+title: "NVMe FDP 原理与源码解析：从主机写入提示到 SSD 回收单元"
 date: 2026-12-27
 tags: ["NVMe", "SSD", "FDP", "FTL", "Linux 内核", "源码阅读"]
 description: "拆解 NVMe FDP 的作用与对象模型，结合 Meta CacheLib、Linux v7.4 内核和 QEMU v10.2.4 源码追踪 Placement ID 从应用下发到设备落盘的关键链路。"
