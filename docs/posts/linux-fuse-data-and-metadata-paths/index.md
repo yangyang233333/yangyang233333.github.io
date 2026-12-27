@@ -1,5 +1,5 @@
 ---
-title: "从源码看 Linux 7.4 FUSE 的数据面与元数据面"
+title: "Linux FUSE 源码解析"
 date: 2026-12-27
 tags: ["FUSE", "Linux 内核", "文件系统", "I/O", "源码阅读"]
 description: "用 9 组实验追踪 Linux 7.4 FUSE 的元数据和读写请求，解释为什么读命中缓存仍会查询属性，只写打开也可能触发读取。"
