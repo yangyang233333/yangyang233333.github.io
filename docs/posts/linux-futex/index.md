@@ -1,5 +1,5 @@
 ---
-title: "Linux futex 原理：一次锁竞争，为什么调用两次 WAKE？"
+title: "Linux futex 原理解读"
 date: 2026-12-28
 tags: ["Linux 内核", "futex", "并发编程", "源码阅读"]
 description: "从一次 pthread 互斥锁竞争追到 Linux 等待队列，用四组 strace 实验解释两次 WAKE、提前唤醒和 ABA。"
