@@ -1,5 +1,5 @@
 ---
-title: "cuTile 编程模型与编译原理：从数据分块到 GPU 线程映射"
+title: "NVIDIA cuTile 编程模型与编译原理"
 date: 2026-12-31
 tags: ["CUDA", "GPU", "编译器", "cuTile"]
 description: "从 SM、warp 和共享内存 bank 讲起，对照 CUDA C++ 与 cuTile Python，沿源码、Tile IR 和 Hopper 机器指令还原向量加法与矩阵转置的线程分工。"
