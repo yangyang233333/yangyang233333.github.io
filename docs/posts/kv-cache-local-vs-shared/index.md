@@ -1,5 +1,5 @@
 ---
-title: "KV Cache 卸载：选本地 NVMe，还是共享存储？"
+title: "[VAST] KV Cache 卸载：选本地 NVMe，还是共享存储？"
 date: 2027-01-01
 tags: ["KV Cache", "大模型推理", "NVMe", "分布式存储"]
 description: "沿用 VAST 的 64 卡算例，从一次跨节点续写算出 KV Cache 的读写带宽、保留容量和 SSD 每日写入量。"
